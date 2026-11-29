@@ -18,6 +18,54 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-11-29 — Slice 6, security advisories touching `http.server` (CHECKED, NOT APPLICABLE TO THIS CODEBASE)
+
+Picked slice 6 (security advisories) rather than slice 4 (durable execution -
+no Postgres on the table, nothing new to check) or slice 5 (observability -
+OTel GenAI semconv was just re-checked 2026-11-28, still "Development"),
+since RESEARCH_LOG's own note names slices 4-6 as the least-recently-checked
+rotation (no dedicated re-check since the 2026-09-11 baseline), and slice 6
+is the one with a concrete, dated thing to look for: `web_server.py`
+(`from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer`) is
+the one place this project exposes network-facing stdlib code.
+
+**Found real, dated 2026 CVEs in the `http.server`/`http.client`/`wsgiref`
+family - none apply to this codebase's reachable paths.** CVE-2026-1502
+(CPython, fixed before 3.10.21): CR/LF bytes weren't rejected in
+`http.client`'s proxy-tunnel header/host handling - this project never acts
+as an HTTP client (no `requests`/`anthropic`/`openai` installed or reachable
+in this environment, confirmed in prior checkpoints' research). CVE-2026-0672
+(`http.cookies.Morsel` header injection) and CVE-2026-0865
+(`wsgiref.headers.Headers` newline injection) - this project uses neither
+`http.cookies` nor `wsgiref` anywhere. A researcher write-up (not an official
+CVE) also describes CRLF injection in `http.server` itself via header values
+built from untrusted input. Checked `web_server.py` directly: all three
+`send_header()` call sites (`_send_json`/`_send_html`) pass only static
+literals (`"application/json"`, `"text/html; charset=utf-8"`) or a
+server-computed `Content-Length` - never anything derived from `self.path`,
+request headers, or the request body. No request-derived value reaches a
+response header anywhere in this file, so the CRLF-injection class these
+advisories describe has no entry point here. Running Python 3.11.18 in this
+environment, for reference, though the specific CVE fix-version bar
+(3.10.21) doesn't matter given the above.
+
+**No code change results from this.** `http.server`'s own docs already say
+it "is not recommended for production use" (the same caveat CVE-2021-28861's
+dispute notes) - already a known, accepted limitation of this dev-facing
+dashboard server, not a new finding. Noted here so a future session doesn't
+re-walk the same advisories from scratch; the next slice-6 check should look
+for anything new rather than re-confirming this one.
+
+Sources: [CVE-2026-1502](https://cve.circl.lu/vuln/CVE-2026-1502), [python.org security-announce 2026-04](https://mail.python.org/archives/list/security-announce@python.org/2026/4/), [CVE-2026-3644 http.cookies](https://mail.python.org/archives/list/security-announce@python.org/thread/H6CADMBCDRFGWCMOXWUIHFJNV43GABJ7/), [CRLF injection in CPython's http.server and wsgiref (researcher write-up)](https://aydinnyunus.github.io/2026/04/24/crlf-injection-cpython-http-server-wsgiref/), [CVE-2021-28861 (disputed)](https://www.wiz.io/vulnerability-database/cve/cve-2021-28861)
+
+**Not re-checked this run, so not claimed as current:** slice 4 (durable
+execution) and slice 5 (observability, beyond semconv's own 2026-11-28
+re-check) still reflect the 2026-09-11 baseline. Next session picking the
+research slice should treat those, not slice 6 (re-checked today) or slice 1
+(re-checked 2026-11-27), as the least-recently-checked.
+
+---
+
 ## 2026-11-28 — Open watch items re-check: promptfoo license, OTel GenAI semconv (BOTH: NOTHING CHANGED)
 
 Picked the two explicit "Open watch items" from the 2026-09-11 baseline sweep

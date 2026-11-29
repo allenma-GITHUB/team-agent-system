@@ -1,3 +1,184 @@
+# Daily Progress Report - November 29, 2026
+
+## 🐛 CHECKPOINT 112: THE GEMINI/GROQ/NVIDIA SINGLE-SHOT BRANCH REPORTED A GENUINELY EMPTY PROVIDER RESPONSE AS A COMPLETED, APPROVED, BEST-QUALITY TASK
+
+Session opened detached from `refs/heads/main`, six commits ahead of local
+`main` (`c152555`) at `810b461` (checkpoint 111's commit, plus its separately
+committed research entry) - `git fetch origin main` showed `origin/main` was
+already at `810b461` too, so this was the same recurring shape checkpoints
+107-111 each hit (a prior session ending in detached HEAD without
+fast-forwarding the branch pointer), not lost or unpushed work. Re-pointed
+`main` at `origin/main` (`git checkout -B main origin/main`) and moved on.
+Ran the full 94-file suite before starting new work - all green. Restored
+the two seed files the run dirtied afterward.
+
+### 🔎 Research pass
+
+Picked rotation slice 6 (security advisories) over slices 4/5 - full
+reasoning and findings in `RESEARCH_LOG.md`'s new top entry. Short version:
+real, dated 2026 CPython CVEs exist in the `http.server`/`http.client`/
+`wsgiref` family (header/CRLF injection), but `web_server.py`'s own
+`send_header()` calls never pass a request-derived value - confirmed by
+reading every call site - so none of the three CVEs found have a reachable
+entry point here. No code change; findings recorded so the next slice-6
+check starts from here instead of re-walking the same advisories.
+
+### 🐛 Proven live before touching anything
+
+Checked this checkpoint's build candidate against the standing backlog's
+most concrete item: `DAILY_ROUTINE_PROMPT.md`'s own step 3A ("scoped to
+today's task... check how it is actually done") plus the residual limit
+named in prior checkpoints' Next Steps - "the gemini/groq/nvidia single-shot
+path's empty-string passthrough" - never actually chased until now.
+
+Read `task_executor_v2.py`'s `_run_locked()` end to end. The tool-calling
+branch (reached when `self.llm.supports_tools()` is true - mock/anthropic/
+openai) was already fixed to handle `run.final_content` being legitimately
+empty on a real completed run: `if run.final_content: ... elif
+run.completed(): analysis = "(none: ...)" ... else: ...` (see that block's
+own comment). A few lines below it, the non-tool-calling branch (gemini/
+groq/nvidia - reached when `supports_tools()` is false) still had:
+
+```python
+result = self.llm.generate(prompt, task_type=self.department)
+analysis = result.get("content", analysis)   # the bug
+...
+quality_score = 4.0                           # hardcoded regardless
+```
+
+`result.get("content", analysis)` looks like a safe fallback to the mock
+placeholder analysis set earlier in the method, but every real `generate()`
+return - mock included - always carries a `"content"` key, so that default
+can never actually fire; it is dead code. A provider that returns
+successfully (no exception - safety filtering, an empty completion body,
+anything that isn't an outright API failure) with `content: ""` silently
+became `analysis = ""` verbatim, with `quality_score` hardcoded to `4.0` two
+lines later regardless of whether any real content existed.
+
+Confirmed live with a duck-typed stand-in provider (`supports_tools()` ->
+`False`, `generate()` -> `{"content": "", "provider": "gemini", ...}`, no
+exception raised - the same pattern `tests/test_llm_exception_escalates.py`
+already uses to exercise this method without real API keys/packages, which
+this environment has neither of):
+
+```
+PRE-FIX:  status=completed  approved=True   quality_score=4.0  analysis=''
+POST-FIX: status=escalated  approved=False  quality_score=1.0
+          analysis='Escalated, not executed: the provider returned no
+                    content for this call. Partial output: (none: the
+                    provider returned no content for this call)'
+```
+
+A blank, unreviewable answer was being reported as the agent's best
+possible output and approved - the exact signature bug this project has
+closed four times before (checkpoints 27, 28, 34, 36: unfinished work
+recorded as done), now found in the one remaining branch of this method
+that hadn't been checked for it.
+
+### 🔧 Fix
+
+`task_executor_v2.py`'s non-tool-calling branch now checks `result.get
+("content")` for real presence/non-emptiness, mirroring the tool-calling
+branch's own already-fixed pattern: non-empty content -> `analysis =
+content`, `quality_score = 4.0` (unchanged happy path). Empty/`None` content
+-> an honest `"(none: the provider returned no content for this call)"`
+message and `incomplete_reason` set, which routes through the method's
+existing escalation path (same `if incomplete_reason:` branch checkpoints
+27/28/34/36 all rely on) - `status="escalated"`, `approved=False`,
+`quality_score=1.0`. Tokens/provider/budget bookkeeping (lines just below,
+already unconditional) is untouched: the attempt still really consumed
+tokens and staff time and is still charged for both, same "attempt really
+happened" accounting the exception branch above it already uses.
+
+### 🧪 Validation
+
+New `tests/test_single_shot_empty_content_escalates.py`, 3 tests: (1) empty-
+string content escalates, with `quality_score < 3.0`, the mock placeholder
+text never appearing, `error_rate == 1.0`, workload released, and the labor
+budget still charged for the real attempt; (2) a provider returning no
+`"content"` key at all (so `.get("content")` is `None`) escalates the same
+way - covers both ways a provider can produce "nothing" rather than assuming
+only the empty-string shape; (3) a regression guard confirming real,
+non-empty content still completes exactly as before (`status="completed"`,
+`quality_score=4.0`, the real text, `error_rate == 0.0`). Ran the file twice
+back-to-back - byte-identical output both runs (state reset explicitly in
+`_agent()`, same pattern as `test_llm_exception_escalates.py`). Full
+`tests/test_*.py` suite (95 files) - all green. `python3 -m py_compile
+task_executor_v2.py` clean. Exercised the real CLI end-to-end in an isolated
+temp dir (`submit` + `process` against the mock provider, which is tool-
+capable and so takes the already-correct branch) to confirm the ordinary
+path still runs cleanly through the real pipeline; the changed branch itself
+is only reachable with a non-tool-capable provider (gemini/groq/nvidia),
+none of which are installed in this environment, so the duck-typed-provider
+unit tests above are the only way to exercise it here - same constraint
+`test_llm_exception_escalates.py` already documented and worked around.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed every generated `data/budgets.json`/`data/workflows.json`/
+`data/test_*.json` after every run, per `CLAUDE.md`.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+Scoped to the three providers that don't support tool-calling (gemini,
+groq, nvidia) - currently unreachable in this environment (no API keys, no
+`requests`/`google.generativeai` installed) but live code that will run the
+moment any of those are configured. A real call to one of those providers
+that returns successfully but with empty/no content now reports
+`status="escalated"`, `approved=False`, `quality_score=1.0` instead of
+`status="completed"`, `approved=True`, `quality_score=4.0`. Budget/workload/
+metrics bookkeeping is unchanged; only the status/approval/quality/analysis
+fields differ, and only on the empty-content case - a provider that returns
+real content is unaffected.
+
+### 📝 Next Steps
+
+- All standing policy-question items (token-cost rate, placeholder
+  department heads, `must_approve_over_100k`, `agent_decisions.py:57`'s
+  task-id mismatch, `customer_satisfaction`, `EventBus.subscribe()` zero
+  subscribers, `WorkflowStep.input_schema`/`timeout_minutes`/
+  `retry_on_failure`/`max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three workflow
+  templates' unapprovable `design_lead`/`ceo`/`tech_lead` `approval_role`s,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note, the
+  negation-handling residual limits, the
+  `tests/test_concurrent_first_creation.py` threading flake, the
+  cross-department file-write race, checkpoint 107's
+  multi-department-tie-breaking observation, `task_executor_v2.py:570`'s
+  dead `quality_score = 0.0` initializer, and checkpoint 109's resurfaced
+  `can_execute()` `skill_level < 4` skill-gap-bypass policy question) -
+  unchanged, still open. The skill_level gate remains the most actionable
+  owner decision pending.
+- **Closed this session**: the gemini/groq/nvidia single-shot path's
+  empty-string/no-content passthrough - see above. This was the last of the
+  three residual limits named together in past checkpoints' Next Steps
+  (`gemini/groq/nvidia single-shot path's empty-string passthrough`); the
+  other two (threading flake, cross-department file-write race) remain open.
+- `static/dashboard.html` got a dedicated, full top-to-bottom read this
+  session (not just a fork pass among several modules) looking for the same
+  bug families checkpoints 109-111 found there. One inconsistency surfaced -
+  `dept-grid`'s two `d.name` sites (the department card heading and the
+  `<select>` options) render unescaped, while every other dynamic field in
+  this file is escaped, including the file's own stated "every dynamic
+  field gets escaped" rule (see the `expense_breakdown` comment). **Not
+  fixed**: confirmed via `departments.py`/`web_server.py` that
+  `get_departments()` only ever reads department names from `config.json`,
+  and `create_department()` has no caller anywhere in this codebase (it's
+  the standing dead-code question already in Next Steps) - there is no
+  reachable path today for user- or task-supplied text to reach `d.name`,
+  so this is a latent inconsistency, not a demonstrable live defect, per
+  CLAUDE.md's "do not fix what you have not demonstrated." Worth revisiting
+  if `create_department()` is ever wired to a reachable caller - at that
+  point `d.name` must be escaped before it is, not after.
+- No new non-policy, self-contained gap beyond the items above was spotted
+  and deliberately left this session.
+
+---
+
 # Daily Progress Report - November 28, 2026
 
 ## 🐛 CHECKPOINT 111: THE DASHBOARD'S OWN TOKENS-USED/QUALITY-SCORE LINES HAD THE SAME TRUTHY-ZERO BUG CHECKPOINTS 104/106 ALREADY FIXED AT TWO OTHER SITES, UNSWEPT TO THE BROWSER

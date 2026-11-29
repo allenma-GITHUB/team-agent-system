@@ -699,10 +699,33 @@ class DepartmentHeadAgent(BaseAgent):
                     # task - and record that tools were not used, so a report
                     # never implies a lookup that never happened.
                     result = self.llm.generate(prompt, task_type=self.department)
-                    analysis = result.get("content", analysis)
+                    # result.get("content", analysis) looked like a safe
+                    # fallback to the mock placeholder set above, but every
+                    # real generate() return - mock included - always carries
+                    # a "content" key, so that default never actually fires.
+                    # A provider that returns successfully (no exception) but
+                    # with a genuinely empty completion (safety filtering, an
+                    # empty response body - gemini/groq/nvidia can all do
+                    # this) silently became `analysis = ""` here, and
+                    # quality_score was then hardcoded to 4.0 two lines below
+                    # regardless - the exact sibling of the run.final_content
+                    # bug the tool-calling branch above this one was already
+                    # fixed for, just left open on this branch. Confirmed
+                    # live: a stand-in provider returning {"content": "", ...}
+                    # with no exception left this method's return as
+                    # status="completed", approved=True, quality_score=4.0,
+                    # analysis="" - a blank, unreviewable answer reported as
+                    # the agent's best possible output.
+                    content = result.get("content")
+                    if content:
+                        analysis = content
+                        quality_score = 4.0
+                    else:
+                        analysis = "(none: the provider returned no content for this call)"
+                        incomplete_reason = "the provider returned no content for this call"
+                        quality_score = 1.0
                     tokens_used = result.get("tokens_estimate", 0)
                     provider_used = result.get("provider", "mock")
-                    quality_score = 4.0
                     self._emit("llm_response", {
                         "provider": provider_used,
                         "model": result.get("model", "Unknown"),
