@@ -1,6 +1,192 @@
-# Daily Progress Report - November 29, 2026
+# Daily Progress Report - November 30, 2026
 
-## 🐛 CHECKPOINT 112: THE GEMINI/GROQ/NVIDIA SINGLE-SHOT BRANCH REPORTED A GENUINELY EMPTY PROVIDER RESPONSE AS A COMPLETED, APPROVED, BEST-QUALITY TASK
+## 🐛 CHECKPOINT 113: THE "CROSS-DEPARTMENT FILE-WRITE RACE" - NAMED AND LEFT UNPROVEN FOR 12+ CHECKPOINTS - CORRUPTS DATA/*.JSON UNDER REAL CONCURRENT LOAD
+
+Session opened detached from `refs/heads/main` again, six commits ahead of
+the locally-cached `main` ref (same recurring container quirk checkpoints
+107-112 each hit - a prior session's `git checkout -B main origin/main`
+reconciliation apparently doesn't persist across containers). `git fetch
+origin main` confirmed `origin/main` was already at `HEAD`'s commit
+(`a6e6828`, checkpoint 112) - nothing lost or unpushed. Re-pointed `main` at
+`origin/main` and moved on. Ran the full 95-file suite before starting new
+work - all green. Restored the two seed files the run dirtied afterward.
+
+### 🔎 Proven live before touching anything
+
+Picked the oldest, most-repeated unproven item in the standing backlog: "the
+cross-department file-write race (never proven live)," carried unchanged in
+every checkpoint's Next Steps since it was first named (~checkpoint 100-ish,
+alongside the `test_concurrent_first_creation.py` flake). Tried the flake
+first - stress-ran `test_many_brand_new_departments_created_concurrently_
+stay_correct()` 30 times (150 total runs) with GC disabled and heavy padding;
+zero failures. That item's underlying race (`get_agent_for_department()`
+first-creation) was already fixed by the double-checked-locking patch its
+own test file documents - nothing left to chase there today.
+
+The file-write race was different. `BudgetManager.save()`, `AgentRegistry.
+save()`, and `PerformanceAnalytics.save()` - the three JSON-persisted
+managers `TaskExecutor.execute_parallel()` shares across every
+department-head worker thread - each do a plain "read shared in-memory
+state -> `open(path, 'w')` -> `json.dump()`" with **no synchronization at
+all**. `AgentRegistry` has a lock, but it only guards `register()`'s
+check-then-act; `task_executor_v2.py` calls `agent_state_registry.save()`
+directly on two other paths (lines 636 and 832, the delegation hand-off and
+normal completion paths) with no lock held. `BudgetManager` and
+`PerformanceAnalytics` have never had a lock of any kind.
+
+Confirmed live with a direct repro: 200 brand-new departments, each
+pre-loaded with 20,000 padding `ExpenseRecord`s (to make each `save()`'s
+`json.dump()` slow enough to widen the interleaving window), then 400
+threads each committing one real $1.00 expense via `request_expense()`
+round-robin across the 200 departments. Reproduced both failure shapes
+across a handful of runs:
+- **Outright corruption**: `json.decoder.JSONDecodeError: Extra data: line
+  185198 column 2` - `data/budgets.json` literally failed to parse back.
+  Two threads' `open(path, 'w')` calls (each truncating the same inode,
+  each tracking its own independent write offset) had their `write()`
+  syscalls genuinely interleave - Python's GIL is released during real
+  blocking I/O, which is exactly the window this needs.
+- **Silent lost spend, no corruption**: valid JSON, but on-disk total
+  `spent` across all departments was `395.0` against a real in-memory total
+  of `400.0`, while the on-disk `expense_log` length matched the in-memory
+  length exactly (`20400` both). An earlier, less-complete `save()`
+  snapshot's write finished landing on disk *after* a later, more-complete
+  one finished - last-call-order on the Python side doesn't guarantee
+  last-landed-on-disk order once two threads' writes can overlap. A process
+  restart after this would silently reload a department as having spent
+  less than it actually did - a real budget-enforcement integrity bug, not
+  just a crash risk.
+
+This is the exact shape of bug this project's own `AgentRegistry.register()`
+lock and `get_agent_for_department()`'s double-checked lock were already
+written to prevent (see their comments) - just unguarded at the two other
+managers that share the identical "one shared instance, one unsynchronized
+full-file-rewrite `save()`, called from parallel department-head threads"
+shape. Separately stress-tested whether the simpler in-memory `budget.spent
++= amount` read-modify-write could itself lose an update under the GIL (the
+other plausible mechanism): 5 trials of 1,000 same-department concurrent
+requests each, GC disabled - zero losses. The provable, reproducible defect
+is specifically the unsynchronized `save()` call, not the `+=` itself.
+
+### 🔧 Fix
+
+Added a `threading.RLock()` to all three classes (`BudgetManager`,
+`AgentRegistry`, `PerformanceAnalytics`) and put every method that mutates
+shared state and/or calls `save()` under it - not just `save()` itself, so
+the read-modify-write-then-persist sequences (`request_expense()`,
+`reserve_funds()`, `confirm_reservation()`, `cancel_reservation()`,
+`allocate()`, `get_budget()`/`_roll_if_due()`'s period-rollover path,
+`record_task()`) are also atomic with respect to each other, not just their
+file writes. `RLock`, not `Lock`, because `register()` already holds its
+lock across an internal `self.save()` call, and `get_budget()`/
+`request_expense()` nest the same way here - reentrant locking lets the
+outer method hold the lock across its own internal calls without
+deadlocking. The read-only aggregate methods that trigger a possible
+rollover-and-save as a side effect (`organization_summary()`,
+`over_budget_departments()`, `rollover_history()`) are locked too, for the
+same reason. `AgentRegistry`'s existing `_register_lock` was renamed `_lock`
+and reused for `save()` itself, so the two call sites in
+`task_executor_v2.py` that call `save()` directly (outside `register()`) are
+now covered without any change needed there.
+
+No behavior change to what any operation computes or returns - every
+method's inputs, outputs, and business logic are byte-for-byte the same;
+only the ordering/atomicity of concurrent access changed. The cost is
+real, flagged here per CLAUDE.md rather than left silent: `save()` calls
+across threads are now fully serialized instead of (unsafely) overlapping,
+so a save-heavy workload with a very large `expense_log`/`agent_metrics`
+will see concurrent completions queue up behind each other's full-file
+rewrite instead of racing. For this project's real data sizes (a handful of
+departments and tasks) this is immaterial; it would only start to matter if
+`expense_log` or `agent_metrics` grew into the tens of thousands of entries
+under heavy concurrent load, at which point a real append-only log or a
+per-department shard would be the next step - not attempted here, since
+nothing in this project's actual usage approaches that scale today.
+
+### 🧪 Validation
+
+New `tests/test_concurrent_save_file_race.py`, 3 tests (one per manager):
+many threads committing real state concurrently against a padded
+in-memory structure (to keep each `save()` slow enough to exercise real
+contention at a size that still finishes in seconds, rather than
+re-running the multi-minute repro above), asserting the resulting
+`data/*.json` parses and its totals exactly match the real in-memory
+totals - not merely "didn't crash." Confirmed the test actually catches the
+regression: `git stash` (reverting to pre-fix code) made the first test fail
+immediately with a real mismatch (`disk_total=178.0` vs. `mem_total=180.0`,
+the same lost-update shape as the hand-run repro); `git stash pop` restored
+the fix and all three pass again. Ran the new file twice back-to-back
+(idempotent, no leftover `data/test_cbsfr_*.json`). Full `tests/test_*.py`
+suite (96 files including the new one) run twice back-to-back - all green
+both times. `python3 -m py_compile` clean on `budgets.py`, `agent_state.py`,
+`performance.py`, and the new test file. Exercised the real CLI end-to-end
+in an isolated temp dir (`submit` + `process` against the mock provider) -
+runs cleanly through the now-locked managers. Restored
+`data/agent_states.json`/`data/performance_metrics.json` and removed every
+generated `data/budgets.json`/`data/workflows.json` after every run, per
+CLAUDE.md.
+
+### Behavior change: no (concurrency/integrity fix only), named here per CLAUDE.md anyway
+
+Every method's computed result is unchanged; only concurrent-access
+ordering changed, from "unsynchronized, provably corrupting" to
+"serialized, provably correct." Flagged under this heading anyway because
+it changes the *reliability* of what gets persisted under load, which is
+exactly the kind of thing CLAUDE.md's "say when behavior changes" rule
+exists to surface even when the happy-path numbers are identical.
+
+### 📝 Next Steps
+
+- **Closed this session**: the cross-department file-write race - the last
+  of the three residual limits named together since roughly checkpoint 100
+  (`test_concurrent_first_creation.py` threading flake - re-stress-tested
+  this session, confirmed already fixed, not reopened; cross-department
+  file-write race - fixed above; gemini/groq/nvidia single-shot path - fixed
+  at checkpoint 112).
+- **Not fixed, flagged as a likely sibling**: `workflows.py`'s
+  `WorkflowManager` has the identical unguarded `save()` shape (no lock at
+  all, called from `create_instance()`, `complete_step()`, `execute_step()`,
+  `approve_step()`, `retry_blocked_step()`, `get_next_step()`,
+  `check_complete()` - at least nine call sites). Not proven live this
+  session (workflow execution in this codebase is not driven by the same
+  parallel-department-thread pool `TaskExecutor.execute_parallel()` uses, so
+  the concurrent-access shape that made the other three provable here may or
+  may not be reachable the same way) - per CLAUDE.md, flagged rather than
+  fixed on suspicion alone. A future session's "prove it live" starting
+  point: find or build a concurrent caller of `WorkflowManager`'s mutating
+  methods and repeat this session's repro shape against it.
+- **Noted, not pursued**: the in-memory `budget.spent += amount`
+  read-modify-write race under the GIL remains theoretically possible (CPython
+  does not guarantee atomicity across the LOAD/ADD/STORE sequence of an
+  attribute `+=`) but was stress-tested (5 x 1,000 concurrent same-department
+  requests, GC disabled) with zero reproductions, and is now additionally
+  covered by the same lock this checkpoint added around `request_expense()`'s
+  whole body anyway - mentioned for completeness, not a residual gap.
+- All standing policy-question items from checkpoints 42-112's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_100k`,
+  `agent_decisions.py:57`'s task-id mismatch, `customer_satisfaction`,
+  `EventBus.subscribe()` zero subscribers, `WorkflowStep.input_schema`/
+  `timeout_minutes`/`retry_on_failure`/`max_retries`, `AgentProfile.
+  capabilities`, `core.py`'s `agent_registry`/`skill_registry`,
+  `OrganizationDecisionMaker`, `departments.py`'s `create_department()`/
+  `list_departments()` (including `static/dashboard.html`'s unescaped
+  `d.name` sites, latent but unreachable until `create_department()` gets a
+  real caller), the weekly-hours accumulator, `main_v2.run_agent()`'s
+  injection point, `rollover_forfeiture_threshold`'s hardcoded default, the
+  three workflow templates' unapprovable `design_lead`/`ceo`/`tech_lead`
+  `approval_role`s, `DecisionResult.decision`'s dead `"reject"` branch,
+  `web_server.py`'s `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note, the
+  negation-handling residual limits, `task_executor_v2.py:570`'s dead
+  `quality_score = 0.0` initializer, and checkpoint 109's resurfaced
+  `can_execute()` `skill_level < 4` skill-gap-bypass policy question) -
+  unchanged, still open. The skill_level gate remains the most actionable
+  owner decision pending.
+
+---
+
+
 
 Session opened detached from `refs/heads/main`, six commits ahead of local
 `main` (`c152555`) at `810b461` (checkpoint 111's commit, plus its separately

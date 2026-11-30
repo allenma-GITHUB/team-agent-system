@@ -186,11 +186,20 @@ class AgentRegistry:
     def __init__(self, data_file: str = "data/agent_states.json"):
         self.data_file = Path(data_file)
         self.agents: Dict[str, AgentState] = {}
-        # Guards register()'s check-then-act (below) - two threads racing to
-        # register the same brand-new agent_id for the first time could
-        # otherwise each create and cache a separate AgentState, one of
-        # which silently loses every update made to it afterward.
-        self._register_lock = threading.Lock()
+        # Guards register()'s check-then-act (below) AND save() itself -
+        # two threads racing to register the same brand-new agent_id for
+        # the first time could otherwise each create and cache a separate
+        # AgentState, one of which silently loses every update made to it
+        # afterward. Also closes a second, separately-proven race: nothing
+        # previously serialized save() against concurrent callers outside
+        # register() (task_executor_v2.py calls
+        # agent_state_registry.save() directly on its own, per-task,
+        # per-department-thread completion path) - the same
+        # concurrent-full-file-rewrite corruption proven live in
+        # budgets.py's identical unguarded save() (see its own lock
+        # comment for the repro). RLock, not Lock, so register()'s
+        # already-held lock can call self.save() without deadlocking.
+        self._lock = threading.RLock()
         self.load()
 
     def load(self):
@@ -224,20 +233,21 @@ class AgentRegistry:
 
     def save(self):
         """Persist agent states to file."""
-        self.data_file.parent.mkdir(parents=True, exist_ok=True)
-        data = {}
-        for agent_id, state in self.agents.items():
-            data[agent_id] = {
-                "profile": asdict(state.profile),
-                "metrics": asdict(state.metrics),
-                "relationships": {rel_id: asdict(rel) for rel_id, rel in state.relationships.items()},
-                "current_workload": state.current_workload,
-                "active_hours": state.active_hours,
-                "learned_preferences": state.learned_preferences,
-                "availability_until": state.availability_until
-            }
-        with open(self.data_file, 'w') as f:
-            json.dump(data, f, indent=2)
+        with self._lock:
+            self.data_file.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            for agent_id, state in self.agents.items():
+                data[agent_id] = {
+                    "profile": asdict(state.profile),
+                    "metrics": asdict(state.metrics),
+                    "relationships": {rel_id: asdict(rel) for rel_id, rel in state.relationships.items()},
+                    "current_workload": state.current_workload,
+                    "active_hours": state.active_hours,
+                    "learned_preferences": state.learned_preferences,
+                    "availability_until": state.availability_until
+                }
+            with open(self.data_file, 'w') as f:
+                json.dump(data, f, indent=2)
 
     def register(self, profile: AgentProfile) -> AgentState:
         """Register a new agent or return existing. Double-checked locking:
@@ -245,7 +255,7 @@ class AgentRegistry:
         if profile.agent_id in self.agents:
             return self.agents[profile.agent_id]
 
-        with self._register_lock:
+        with self._lock:
             if profile.agent_id in self.agents:  # another thread may have won the race
                 return self.agents[profile.agent_id]
             state = AgentState(profile=profile)

@@ -8,6 +8,7 @@ than letting agents execute or delegate as if resources were unlimited.
 """
 import json
 import statistics
+import threading
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
@@ -143,6 +144,20 @@ class BudgetManager:
         self.budgets: Dict[str, DepartmentBudget] = {}
         self.expense_log: List[ExpenseRecord] = []
         self.rollover_log: List[PeriodRollover] = []
+        # Guards save() against concurrent department-head threads all
+        # writing this same file at once. Proven live: 400 concurrent
+        # request_expense() calls across 200 brand-new departments
+        # produced a data/budgets.json that failed to parse
+        # ("Extra data") - two threads' open(file, 'w')/json.dump() calls
+        # interleaved their writes, and a third run silently landed a
+        # stale, lower total (395 vs. the real 400) because an
+        # earlier-captured snapshot finished writing to disk after a
+        # later, more complete one. RLock (not Lock) because save() is
+        # also called from inside the lock already held by register()'s
+        # equivalent in agent_state.py's sibling fix, and because
+        # _roll_if_due() calls save() while a caller higher up (get_budget,
+        # organization_summary, ...) may already hold this same lock.
+        self._lock = threading.RLock()
         self.load()
 
     def load(self):
@@ -158,14 +173,15 @@ class BudgetManager:
 
     def save(self):
         """Persist budgets, expense history, and rollover history to file."""
-        self.data_file.parent.mkdir(parents=True, exist_ok=True)
-        data = {
-            "budgets": {dept: asdict(b) for dept, b in self.budgets.items()},
-            "expenses": [asdict(e) for e in self.expense_log],
-            "rollovers": [asdict(r) for r in self.rollover_log],
-        }
-        with open(self.data_file, 'w') as f:
-            json.dump(data, f, indent=2)
+        with self._lock:
+            self.data_file.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "budgets": {dept: asdict(b) for dept, b in self.budgets.items()},
+                "expenses": [asdict(e) for e in self.expense_log],
+                "rollovers": [asdict(r) for r in self.rollover_log],
+            }
+            with open(self.data_file, 'w') as f:
+                json.dump(data, f, indent=2)
 
     def _roll_if_due(self, budget: DepartmentBudget) -> Optional[PeriodRollover]:
         """Lazily resets a budget into a fresh period once its period has
@@ -212,9 +228,10 @@ class BudgetManager:
 
     def allocate(self, department: str, amount: float, period: str = "monthly") -> DepartmentBudget:
         """Set (or reset) a department's budget for a new period."""
-        self.budgets[department] = DepartmentBudget(department=department, allocated=amount, period=period)
-        self.save()
-        return self.budgets[department]
+        with self._lock:
+            self.budgets[department] = DepartmentBudget(department=department, allocated=amount, period=period)
+            self.save()
+            return self.budgets[department]
 
     def ensure_allocated(self, department: str, amount: float, period: str = "monthly") -> DepartmentBudget:
         """Allocate a starting budget only if the department doesn't have one yet.
@@ -222,15 +239,17 @@ class BudgetManager:
         Lets callers seed a default budget on first use (e.g. from config.json)
         without resetting spend that's already been tracked for the period.
         """
-        if department not in self.budgets:
-            return self.allocate(department, amount, period)
-        return self.budgets[department]
+        with self._lock:
+            if department not in self.budgets:
+                return self.allocate(department, amount, period)
+            return self.budgets[department]
 
     def get_budget(self, department: str) -> Optional[DepartmentBudget]:
-        budget = self.budgets.get(department)
-        if budget is not None:
-            self._roll_if_due(budget)
-        return budget
+        with self._lock:
+            budget = self.budgets.get(department)
+            if budget is not None:
+                self._roll_if_due(budget)
+            return budget
 
     def request_expense(self, department: str, amount: float, category: str,
                          description: str = "", task_id: Optional[str] = None,
@@ -241,58 +260,62 @@ class BudgetManager:
             # it, manufacturing available budget rather than spending it.
             return False, f"Expense amount cannot be negative: ${amount:,.2f}"
 
-        budget = self.get_budget(department)
-        if not budget:
-            return False, f"No budget allocated for '{department}'"
+        with self._lock:
+            budget = self.get_budget(department)
+            if not budget:
+                return False, f"No budget allocated for '{department}'"
 
-        if not budget.can_afford(amount):
-            return False, (f"Insufficient budget: ${amount:,.2f} requested, "
-                            f"${budget.available():,.2f} available")
+            if not budget.can_afford(amount):
+                return False, (f"Insufficient budget: ${amount:,.2f} requested, "
+                                f"${budget.available():,.2f} available")
 
-        budget.spent += amount
-        self.expense_log.append(ExpenseRecord(
-            department=department, amount=amount, category=category,
-            description=description, task_id=task_id, agent_id=agent_id
-        ))
-        self.save()
-        return True, "Expense approved"
+            budget.spent += amount
+            self.expense_log.append(ExpenseRecord(
+                department=department, amount=amount, category=category,
+                description=description, task_id=task_id, agent_id=agent_id
+            ))
+            self.save()
+            return True, "Expense approved"
 
     def reserve_funds(self, department: str, reference_id: str, amount: float) -> Tuple[bool, str]:
         """Hold funds for a task pending approval (e.g., a workflow approval gate)."""
         if amount < 0:
             return False, f"Reservation amount cannot be negative: ${amount:,.2f}"
 
-        budget = self.get_budget(department)
-        if not budget:
-            return False, f"No budget allocated for '{department}'"
-        if not budget.reserve(reference_id, amount):
-            return False, (f"Insufficient budget to reserve ${amount:,.2f}, "
-                            f"${budget.available():,.2f} available")
-        self.save()
-        return True, "Funds reserved"
+        with self._lock:
+            budget = self.get_budget(department)
+            if not budget:
+                return False, f"No budget allocated for '{department}'"
+            if not budget.reserve(reference_id, amount):
+                return False, (f"Insufficient budget to reserve ${amount:,.2f}, "
+                                f"${budget.available():,.2f} available")
+            self.save()
+            return True, "Funds reserved"
 
     def confirm_reservation(self, department: str, reference_id: str, category: str,
                              description: str = "", task_id: Optional[str] = None,
                              agent_id: Optional[str] = None) -> float:
         """Approval granted: convert a reservation into a logged expense."""
-        budget = self.get_budget(department)
-        if not budget:
-            return 0.0
-        amount = budget.commit_reservation(reference_id)
-        if amount > 0:
-            self.expense_log.append(ExpenseRecord(
-                department=department, amount=amount, category=category,
-                description=description, task_id=task_id, agent_id=agent_id
-            ))
-            self.save()
-        return amount
+        with self._lock:
+            budget = self.get_budget(department)
+            if not budget:
+                return 0.0
+            amount = budget.commit_reservation(reference_id)
+            if amount > 0:
+                self.expense_log.append(ExpenseRecord(
+                    department=department, amount=amount, category=category,
+                    description=description, task_id=task_id, agent_id=agent_id
+                ))
+                self.save()
+            return amount
 
     def cancel_reservation(self, department: str, reference_id: str):
         """Approval denied: release held funds back to the department."""
-        budget = self.get_budget(department)
-        if budget:
-            budget.release_reservation(reference_id)
-            self.save()
+        with self._lock:
+            budget = self.get_budget(department)
+            if budget:
+                budget.release_reservation(reference_id)
+                self.save()
 
     def approve_decision(self, decision, department: str, cost_per_hour: float = 100.0,
                           task_id: Optional[str] = None) -> Tuple[bool, str]:
@@ -314,15 +337,16 @@ class BudgetManager:
 
     def organization_summary(self) -> Dict[str, float]:
         """Organization-wide totals across all department budgets."""
-        self._roll_all_due()
-        if not self.budgets:
-            return {"total_allocated": 0.0, "total_spent": 0.0, "total_reserved": 0.0, "total_available": 0.0}
-        return {
-            "total_allocated": sum(b.allocated for b in self.budgets.values()),
-            "total_spent": sum(b.spent for b in self.budgets.values()),
-            "total_reserved": sum(b.reserved_total() for b in self.budgets.values()),
-            "total_available": sum(b.available() for b in self.budgets.values()),
-        }
+        with self._lock:
+            self._roll_all_due()
+            if not self.budgets:
+                return {"total_allocated": 0.0, "total_spent": 0.0, "total_reserved": 0.0, "total_available": 0.0}
+            return {
+                "total_allocated": sum(b.allocated for b in self.budgets.values()),
+                "total_spent": sum(b.spent for b in self.budgets.values()),
+                "total_reserved": sum(b.reserved_total() for b in self.budgets.values()),
+                "total_available": sum(b.available() for b in self.budgets.values()),
+            }
 
     def expense_breakdown(self, department: Optional[str] = None) -> Dict[str, float]:
         """Total committed spend per expense category ("labor", "llm_tokens",
@@ -341,12 +365,13 @@ class BudgetManager:
         key when no expense has been logged yet, matching this file's own
         absence-means-never-spent convention.
         """
-        breakdown: Dict[str, float] = {}
-        for expense in self.expense_log:
-            if department is not None and expense.department != department:
-                continue
-            breakdown[expense.category] = breakdown.get(expense.category, 0.0) + expense.amount
-        return breakdown
+        with self._lock:
+            breakdown: Dict[str, float] = {}
+            for expense in self.expense_log:
+                if department is not None and expense.department != department:
+                    continue
+                breakdown[expense.category] = breakdown.get(expense.category, 0.0) + expense.amount
+            return breakdown
 
     def recent_expenses(self, department: Optional[str] = None) -> List[ExpenseRecord]:
         """Every recorded ExpenseRecord, newest first - org-wide or scoped
@@ -363,13 +388,15 @@ class BudgetManager:
         `rollover_log` above, just one field over: the aggregate had a
         reader, the ledger behind it didn't.
         """
-        matches = [e for e in self.expense_log if department is None or e.department == department]
-        return sorted(matches, key=lambda e: e.timestamp, reverse=True)
+        with self._lock:
+            matches = [e for e in self.expense_log if department is None or e.department == department]
+            return sorted(matches, key=lambda e: e.timestamp, reverse=True)
 
     def over_budget_departments(self, threshold: float = 0.9) -> List[str]:
         """Departments whose utilization has crossed the warning threshold."""
-        self._roll_all_due()
-        return [dept for dept, b in self.budgets.items() if b.utilization_pct() >= threshold]
+        with self._lock:
+            self._roll_all_due()
+            return [dept for dept, b in self.budgets.items() if b.utilization_pct() >= threshold]
 
     def rollover_history(self, department: Optional[str] = None) -> List[PeriodRollover]:
         """Every recorded period rollover, newest first - org-wide or scoped
@@ -386,9 +413,10 @@ class BudgetManager:
         through the check" rule `get_budget()`/`organization_summary()`
         already follow, rather than only showing up the next time something
         else happens to touch that department's budget."""
-        self._roll_all_due()
-        matches = [r for r in self.rollover_log if department is None or r.department == department]
-        return sorted(matches, key=lambda r: r.rolled_at, reverse=True)
+        with self._lock:
+            self._roll_all_due()
+            matches = [r for r in self.rollover_log if department is None or r.department == department]
+            return sorted(matches, key=lambda r: r.rolled_at, reverse=True)
 
 
 @dataclass

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import json
 import statistics
+import threading
 
 from agent_state import agent_registry as _default_agent_registry
 from budgets import budget_manager as _default_budget_manager, capacity_manager as _default_capacity_manager
@@ -134,6 +135,16 @@ class PerformanceAnalytics:
         self.agent_metrics: Dict[str, AgentMetrics] = {}
         self.department_metrics: Dict[str, DepartmentMetrics] = {}
         self.system_metrics = SystemMetrics()
+        # Guards save() (and record_task()'s read-modify-write into
+        # agent_metrics ahead of it) against concurrent department-head
+        # threads all calling record_task() for their own just-completed
+        # task at once. Same unguarded concurrent-full-file-rewrite
+        # corruption proven live in budgets.py's identical save() - see
+        # its own lock comment for the repro; this class has the exact
+        # same shape (one shared instance, one save() with no
+        # synchronization, called straight off TaskExecutor's parallel
+        # per-department worker threads).
+        self._lock = threading.RLock()
         self.load()
 
     def load(self):
@@ -149,28 +160,30 @@ class PerformanceAnalytics:
 
     def save(self):
         """Save metrics to file."""
-        self.data_file.parent.mkdir(parents=True, exist_ok=True)
-        data = {
-            "agents": {aid: asdict(m) for aid, m in self.agent_metrics.items()},
-            "departments": {did: asdict(m) for did, m in self.department_metrics.items()},
-            "system": asdict(self.system_metrics)
-        }
-        with open(self.data_file, 'w') as f:
-            json.dump(data, f, indent=2, default=str)
+        with self._lock:
+            self.data_file.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "agents": {aid: asdict(m) for aid, m in self.agent_metrics.items()},
+                "departments": {did: asdict(m) for did, m in self.department_metrics.items()},
+                "system": asdict(self.system_metrics)
+            }
+            with open(self.data_file, 'w') as f:
+                json.dump(data, f, indent=2, default=str)
 
     def record_task(self, agent_id: str, agent_name: str, department: str,
                    quality: float, duration: float, cost: float, success: bool = True):
         """Record task execution result."""
-        if agent_id not in self.agent_metrics:
-            self.agent_metrics[agent_id] = AgentMetrics(
-                agent_id=agent_id,
-                name=agent_name,
-                department=department
-            )
+        with self._lock:
+            if agent_id not in self.agent_metrics:
+                self.agent_metrics[agent_id] = AgentMetrics(
+                    agent_id=agent_id,
+                    name=agent_name,
+                    department=department
+                )
 
-        metrics = self.agent_metrics[agent_id]
-        metrics.update(quality, duration, cost, success)
-        self.save()
+            metrics = self.agent_metrics[agent_id]
+            metrics.update(quality, duration, cost, success)
+            self.save()
 
     def get_agent_metrics(self, agent_id: str) -> Optional[AgentMetrics]:
         """Get metrics for specific agent."""
