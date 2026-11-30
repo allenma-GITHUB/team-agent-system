@@ -18,6 +18,39 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-11-30 — Slice 4, durable execution / persistence (CHECKED, STILL NOTHING ACTIONABLE)
+
+Picked slice 4 over slice 5 (observability) - both were flagged as
+least-recently-checked (still reflecting the 2026-09-11 baseline per
+2026-11-29's entry), and slice 4 is the one with no partial re-check at all
+since then (slice 5's OTel GenAI semconv piece was re-checked 2026-11-28).
+
+Temporal (the project this slice exists to watch, per
+`DAILY_ROUTINE_PROMPT.md`: "relevant only if Postgres is ever on the
+table") had a genuinely large 2026: a $300M Series D at a $5B valuation
+(February), a serverless-workers/workflow-streams announcement at Replay
+2026 (May) aimed at AI agent workflows specifically, new integrations with
+AWS Strands Agents (June), and a $550M Series E at a $12.55B valuation
+(September) with company-reported numbers of 1.9 trillion+ monthly actions
+and 43M+ open-source installs. None of this changes the answer for this
+project: Temporal's AI-agent push is about orchestrating durable workflows
+with retries/replay across process restarts, which is a different problem
+than what `workflows.py`'s `WorkflowManager` solves here (in-process
+task sequencing with budget/approval gates, not crash-resilient replay) -
+and CLAUDE.md's "zero third-party dependencies" standing constraint means
+this is a would-adopt-if-ever question, not a current gap. No Postgres (or
+any other durable-storage dependency) is on the table for this project
+today, so this slice's trigger condition still doesn't hold.
+
+**No code change. No dependency change - research never licenses adding
+one regardless of what it finds.** Slice 5 (observability, beyond the
+semconv-specific 2026-11-28 re-check) is now the least-recently-checked
+slot for the next session that picks the ecosystem rotation.
+
+Sources: [temporal.io/news](https://temporal.io/news), [Temporal raises $300M Series D at a $5B valuation as AI drives demand for Durable Execution](https://temporal.io/blog/temporal-raises-usd300m-series-d-at-a-usd5b-valuation), [Announcing new Temporal capabilities from Replay 2026](https://temporal.io/blog/replay-2026-product-announcements), [Durable Digest: June 2026](https://temporal.io/blog/durable-digest-june-2026), [temporal raises 550m at a 12.55b valuation](https://temporal.io/news/temporal-raises-550m-at-a-12-55b-valuation)
+
+---
+
 ## 2026-11-29 — Slice 6, security advisories touching `http.server` (CHECKED, NOT APPLICABLE TO THIS CODEBASE)
 
 Picked slice 6 (security advisories) rather than slice 4 (durable execution -
