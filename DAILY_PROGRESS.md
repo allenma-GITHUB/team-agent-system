@@ -1,3 +1,203 @@
+# Daily Progress Report - December 1, 2026
+
+## 🐛 CHECKPOINT 114: CHECKPOINT 113'S FLAGGED "LIKELY SIBLING" CONFIRMED LIVE - WORKFLOWENGINE.SAVE() RACES THE SAME WAY, PLUS A SEPARATE, MORE SEVERE INSTANCE_ID COLLISION BUG FOUND WHILE PROVING IT
+
+Session opened on `main` already in sync with `origin/main` at `0902ef8`
+(checkpoint 113 plus its research entry) - no detached-HEAD reconciliation
+needed this time. Ran the full 97-file suite before starting new work -
+all green. Restored the two seed files the run dirtied afterward.
+
+### 🔎 Proven live before touching anything
+
+Picked up the one concrete, actionable item checkpoint 113 left open:
+"`workflows.py`'s `WorkflowManager` has the identical unguarded `save()`
+shape ... not proven live this session ... A future session's 'prove it
+live' starting point: find or build a concurrent caller of
+`WorkflowManager`'s mutating methods and repeat this session's repro shape
+against it."
+
+First checked whether a concurrent caller already exists in production.
+It's subtler than a flat yes/no: `web_server.py`'s `ThreadingHTTPServer`
+runs one thread per request and every workflow-mutating route
+(`/api/workflow/start|next|complete|approve|retry`) does call into the
+single global `workflow_engine` - but every one of those routes is wrapped
+in `_run_capturing_stdout()`, which holds a module-level `_write_lock`
+across the call. So two mutating requests can never race each other
+through the web layer. What that lock does **not** cover: the read-only
+routes (`/api/workflows`, and the per-instance status every mutating
+handler itself re-fetches *after* releasing `_write_lock`) call
+`workflow_engine.get_status()`/`list_instances()` directly, with no lock
+at all - a browser's dashboard auto-refresh (`/api/workflows`, which calls
+`list_instances()`'s `sorted(self.instances.values(), ...)`) running
+concurrently with any write is a real, reachable race the existing
+`_write_lock` does nothing for.
+
+Built a direct repro to confirm the underlying class-level defect rather
+than relying on that read/write analysis alone (`WorkflowEngine` has no
+lock of its own, so it's also unsafe for any caller that doesn't happen to
+replicate `web_server.py`'s incidental locking - a future second web
+layer, a background worker, direct script/test use): a `WorkflowEngine`
+pre-loaded with 50 instances each padded with a 2KB blob (to make each
+`save()`'s `json.dump()` slow enough to widen the interleaving window),
+then 300 threads each calling `create_instance()` concurrently. Reproduced
+**both** of checkpoint 113's failure shapes on this class too, across a
+handful of runs:
+- `RuntimeError: dictionary changed size during iteration` - `save()`'s
+  `for instance_id, instance in self.instances.items()` crashing outright
+  because another thread's `create_instance()` inserted into the same
+  dict mid-iteration.
+- `json.decoder.JSONDecodeError: Extra data` - two threads' `open(path,
+  'w')`/`json.dump()` calls interleaving their writes into one corrupt
+  file, the identical mechanism checkpoint 113 found in `budgets.py`.
+
+This resolves checkpoint 113's open question: the race **is** reachable,
+just not through the exact department-thread-pool shape that made the
+other three provable - any concurrent caller of `WorkflowEngine`'s
+mutating methods hits it, and the web layer's own unlocked read routes are
+one such caller already shipping today.
+
+**Separate finding, not the thing being fixed this session:** while
+building the repro above, single-threaded (no concurrency at all) sanity
+checks on `create_instance()`'s instance-id generation turned up a second,
+unrelated, and considerably more severe defect. `WorkflowTemplate.
+create_instance()` generates its id as
+`f"{self.workflow_id}_{int(time.time())}_{id(input_data) % 10000}"`. In a
+tight loop, `int(time.time())` barely changes and CPython's allocator
+reliably reuses the same memory address for same-sized, short-lived dict
+objects - so `id(input_data) % 10000` collides constantly, not rarely.
+Confirmed live: 2,000 consecutive single-threaded `create_instance({"n":
+i})` calls on one template produced **1,932 colliding ids out of 2,000**
+(96.6%). A colliding id means `self.instances[instance.instance_id] =
+instance` silently overwrites a different, unrelated workflow instance -
+real data loss with zero concurrency involved. This is the project's own
+signature failure mode (work recorded as something it isn't - here,
+"started" wiping out a different, already-in-progress instance under its
+own id) and is strictly worse than the race this checkpoint actually
+fixes, since it doesn't need threads to happen. **Deliberately not fixed
+here** - per CLAUDE.md, a defect found while validating a different,
+already-scoped fix gets flagged with full repro evidence for its own
+session, not folded into this one's diff and test plan. See Next Steps.
+
+### 🔧 Fix
+
+Added a `threading.RLock()` to `WorkflowEngine`, exactly matching
+checkpoint 113's pattern in `budgets.py`/`agent_state.py`/`performance.py`:
+every method that mutates `self.instances`/`self.templates` and/or calls
+`save()` now holds it for its full body - `save()` itself,
+`register_template()`, `create_instance()`, `start_instance()`,
+`complete_step()`, `execute_step()`, `approve_step()`,
+`retry_blocked_step()`, `get_next_step()`, and `check_complete()`. The
+read-only aggregate methods that would otherwise iterate or index into
+`self.instances` while a concurrent writer mutates it -
+`get_instance()`, `list_instances()`, `get_status()` - are locked too,
+closing the exact unprotected-read gap the `web_server.py` analysis above
+identified. RLock, not Lock, because `complete_step()` and `approve_step()`
+each call `self.check_complete()` - itself locked - while still holding
+the lock themselves; `get_next_step()`/`start_instance()` similarly call
+`self.save()` from inside their own lock. `load()` stays unlocked, matching
+the other three classes: it only ever runs once, synchronously, inside
+`__init__()`, before any instance is shared with another thread.
+
+No behavior change to what any operation computes or returns - every
+method's inputs, outputs, and business logic are byte-for-byte the same;
+only the ordering/atomicity of concurrent access changed, from
+"unsynchronized, provably corrupting" to "serialized, provably correct."
+Flagged here anyway per CLAUDE.md's "say when behavior changes" rule, same
+as checkpoint 113: a workflow-heavy concurrent workload now has its
+`save()` calls fully serialized instead of (unsafely) racing, which is
+immaterial at this project's real usage scale (a handful of workflow
+instances) and would only start to matter at a scale nothing here
+approaches today.
+
+### 🧪 Validation
+
+New `tests/test_workflow_concurrent_save_race.py`, 2 tests: (1) 400
+threads each calling the real, lock-guarded `start_instance()` on its own
+distinct, manually-unique-keyed, 6KB-padded instance at once, asserting
+the resulting `data/workflows.json` parses and shows every instance
+actually started on disk, matching the in-memory count exactly; (2) 150
+pre-started instances, 150 threads each calling `complete_step()` on its
+own instance while 10 reader threads hammer `list_instances()`/
+`get_status()` concurrently, asserting no exception from either side and
+that every completion actually landed on disk. Instance ids are assigned
+manually in the test (not through `create_instance()`'s own generator) so
+a failure here can only mean the save()-race fix regressed, not the
+separate id-collision bug noted above - the test's own docstring says so
+explicitly, so a future reader doesn't mistake one bug's evidence for the
+other's.
+
+Confirmed the test actually catches the regression: `git stash` (reverting
+to pre-fix `workflows.py`) made test 1 fail with the exact corrupted-JSON
+symptom (`Extra data: line 4752 column 2`) in 3 of 4 runs - a race
+condition's own inherent flakiness, same caveat checkpoint 113's sibling
+test carries, and why the padding/thread counts here are sized to make it
+fail reliably in practice rather than guaranteed on every single run.
+`git stash pop` restored the fix; both tests then passed twice back-to-back
+with zero failures and no leftover `data/test_wcsr_*.json`. Full
+`tests/test_*.py` suite (98 files including the new one) run twice
+back-to-back - all green both times. `python3 -m py_compile` clean on
+`workflows.py`, `main_v2.py`, `web_server.py`, `task_executor_v2.py`, and
+the new test file. Exercised the real CLI end-to-end in an isolated temp
+dir (`workflow start` -> `next` -> `complete` against the `bug_fix`
+template with the mock provider) - runs cleanly through the now-locked
+engine, `workflow status` shows the completed step with its real
+quality/cost. Restored `data/agent_states.json`/`data/performance_metrics.
+json` and removed every generated `data/budgets.json`/`data/workflows.json`
+after every run, per CLAUDE.md.
+
+### Behavior change: no (concurrency/integrity fix only), named here per CLAUDE.md anyway
+
+Same as checkpoint 113: every method's computed result is unchanged; only
+concurrent-access ordering changed, from "unsynchronized, provably
+corrupting" to "serialized, provably correct."
+
+### 📝 Next Steps
+
+- **Closed this session**: the last standing "likely sibling" from
+  checkpoint 113 - `WorkflowEngine`'s unguarded `save()` - confirmed live
+  and fixed with the same RLock pattern as the other three managers.
+- **New, not fixed - more severe than what this session fixed, and needs
+  its own session**: `WorkflowTemplate.create_instance()`'s instance-id
+  scheme (`f"{workflow_id}_{int(time.time())}_{id(input_data) % 10000}"`)
+  collides on ~96.6% of calls in a tight loop (2,000/2,000 single-threaded
+  calls -> 1,932 collisions, zero concurrency involved) because
+  `int(time.time())` is coarse and `id(input_data) % 10000` repeats
+  whenever CPython's allocator reuses the same address for same-sized,
+  short-lived dicts - which it does, routinely. A colliding id silently
+  overwrites a different, unrelated `WorkflowInstance` in `self.instances`,
+  losing its state outright - no exception, no error field, nothing in
+  `workflow status` to say it happened. Likely low-impact in today's
+  actual usage (one `workflow start` CLI invocation at a time, seconds
+  apart) but proven live and real; a monotonic counter or `uuid.uuid4()`
+  would close it. Not attempted this session - found as a side effect of
+  validating a different, already-scoped fix, and CLAUDE.md's "prove the
+  defect, then one complete increment" doesn't license folding a second,
+  unrelated defect into this one's diff and test plan. Starting point for
+  next session: replace the id scheme, then write a regression test that
+  asserts N instances created in a tight loop (no sleep) all keep distinct
+  ids and none silently overwrites another in `self.instances`.
+- All standing policy-question items from checkpoints 42-113's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_100k`,
+  `agent_decisions.py:57`'s task-id mismatch, `customer_satisfaction`,
+  `EventBus.subscribe()` zero subscribers, `WorkflowStep.input_schema`/
+  `timeout_minutes`/`retry_on_failure`/`max_retries`, `AgentProfile.
+  capabilities`, `core.py`'s `agent_registry`/`skill_registry`,
+  `OrganizationDecisionMaker`, `departments.py`'s `create_department()`/
+  `list_departments()`, the weekly-hours accumulator, `main_v2.run_agent()`'s
+  injection point, `rollover_forfeiture_threshold`'s hardcoded default, the
+  three workflow templates' unapprovable `design_lead`/`ceo`/`tech_lead`
+  `approval_role`s, `DecisionResult.decision`'s dead `"reject"` branch,
+  `web_server.py`'s `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note, the
+  negation-handling residual limits, `task_executor_v2.py:570`'s dead
+  `quality_score = 0.0` initializer, and checkpoint 109's resurfaced
+  `can_execute()` `skill_level < 4` skill-gap-bypass policy question) -
+  unchanged, still open. The skill_level gate remains the most actionable
+  owner decision pending.
+
+---
+
 # Daily Progress Report - November 30, 2026
 
 ## 🐛 CHECKPOINT 113: THE "CROSS-DEPARTMENT FILE-WRITE RACE" - NAMED AND LEFT UNPROVEN FOR 12+ CHECKPOINTS - CORRUPTS DATA/*.JSON UNDER REAL CONCURRENT LOAD

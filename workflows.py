@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, Callable, Any, Tuple
 from enum import Enum
 from pathlib import Path
 import json
+import threading
 import time
 from datetime import datetime
 
@@ -199,6 +200,26 @@ class WorkflowEngine:
         # step's approval_role, instead of trusting whatever identity string
         # a caller happens to pass. Same DI pattern as budget_manager above.
         self.agent_state_registry = agent_state_registry or _default_agent_state_registry
+        # Guards self.instances (and self.templates) against concurrent
+        # mutation/iteration, and serializes save()'s full-file rewrite.
+        # Proven live (not assumed): WorkflowEngine had the identical
+        # unsynchronized "mutate shared dict -> open(path, 'w') ->
+        # json.dump()" shape budgets.py/agent_state.py/performance.py had
+        # before checkpoint 113's fix, with no lock at all. A direct repro
+        # - many threads calling create_instance() concurrently against a
+        # padded instances dict, bypassing web_server.py's own _write_lock
+        # (which only serializes the mutating HTTP routes among
+        # themselves, never against the unlocked read-only /api/workflows
+        # and per-instance status routes that read self.instances directly)
+        # - reliably hit both of that checkpoint's failure shapes on this
+        # class too: `RuntimeError: dictionary changed size during
+        # iteration` (save()'s `for instance_id, instance in
+        # self.instances.items()`, racing another thread's dict insert)
+        # and outright corrupt JSON (`Extra data`) when two save() calls'
+        # writes interleaved. RLock, not Lock, because complete_step()/
+        # approve_step() call self.check_complete() - which itself takes
+        # this lock - while still holding it themselves.
+        self._lock = threading.RLock()
         self.load()
 
     def load(self):
@@ -225,51 +246,55 @@ class WorkflowEngine:
 
     def save(self):
         """Persist instances to file."""
-        self.data_file.parent.mkdir(parents=True, exist_ok=True)
-        data = {}
-        for instance_id, instance in self.instances.items():
-            data[instance_id] = {
-                "workflow_id": instance.workflow_id,
-                "workflow_name": instance.workflow_name,
-                "instance_id": instance.instance_id,
-                "input_data": instance.input_data,
-                "status": instance.status.value,
-                "current_step": instance.current_step,
-                "step_results": instance.step_results,
-                "step_status": {k: v.value for k, v in instance.step_status.items()},
-                "created_at": instance.created_at,
-                "started_at": instance.started_at,
-                "completed_at": instance.completed_at,
-                "error": instance.error,
-            }
-        with open(self.data_file, 'w') as f:
-            json.dump(data, f, indent=2)
+        with self._lock:
+            self.data_file.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            for instance_id, instance in self.instances.items():
+                data[instance_id] = {
+                    "workflow_id": instance.workflow_id,
+                    "workflow_name": instance.workflow_name,
+                    "instance_id": instance.instance_id,
+                    "input_data": instance.input_data,
+                    "status": instance.status.value,
+                    "current_step": instance.current_step,
+                    "step_results": instance.step_results,
+                    "step_status": {k: v.value for k, v in instance.step_status.items()},
+                    "created_at": instance.created_at,
+                    "started_at": instance.started_at,
+                    "completed_at": instance.completed_at,
+                    "error": instance.error,
+                }
+            with open(self.data_file, 'w') as f:
+                json.dump(data, f, indent=2)
 
     def register_template(self, template: WorkflowTemplate) -> None:
         """Register a workflow template."""
-        self.templates[template.workflow_id] = template
+        with self._lock:
+            self.templates[template.workflow_id] = template
 
     def create_instance(self, workflow_id: str, input_data: Dict[str, Any]) -> Optional[WorkflowInstance]:
         """Create workflow instance from template."""
-        template = self.templates.get(workflow_id)
-        if not template:
-            return None
+        with self._lock:
+            template = self.templates.get(workflow_id)
+            if not template:
+                return None
 
-        instance = template.create_instance(input_data)
-        self.instances[instance.instance_id] = instance
-        self.save()
-        return instance
+            instance = template.create_instance(input_data)
+            self.instances[instance.instance_id] = instance
+            self.save()
+            return instance
 
     def start_instance(self, instance_id: str) -> bool:
         """Start workflow execution."""
-        instance = self.instances.get(instance_id)
-        if not instance or instance.status != WorkflowStatus.PENDING:
-            return False
+        with self._lock:
+            instance = self.instances.get(instance_id)
+            if not instance or instance.status != WorkflowStatus.PENDING:
+                return False
 
-        instance.status = WorkflowStatus.IN_PROGRESS
-        instance.started_at = datetime.utcnow().isoformat()
-        self.save()
-        return True
+            instance.status = WorkflowStatus.IN_PROGRESS
+            instance.started_at = datetime.utcnow().isoformat()
+            self.save()
+            return True
 
     def _unmet_dependencies(self, instance: WorkflowInstance, step: WorkflowStep) -> List[str]:
         """depends_on step_ids that aren't COMPLETED/APPROVED yet - the same
@@ -312,87 +337,88 @@ class WorkflowEngine:
         names a step_id directly - from skipping that entirely, bypassing
         any approval gate on the skipped steps in the process.
         """
-        instance = self.instances.get(instance_id)
-        if not instance:
-            return False
-
-        template = self.templates.get(instance.workflow_id)
-        step = template.get_step_by_id(step_id) if template else None
-
-        if step:
-            unmet = self._unmet_dependencies(instance, step)
-            if unmet:
-                instance.error = (
-                    f"Step '{step.name}' cannot be completed: depends on "
-                    f"{', '.join(unmet)}, which {'is' if len(unmet) == 1 else 'are'} not done yet"
-                )
-                self.save()
+        with self._lock:
+            instance = self.instances.get(instance_id)
+            if not instance:
                 return False
 
-            # output_schema declares what a real result must contain -
-            # checked here, the one place every caller (execute_step(),
-            # a direct complete_step() call) ends up, so a step whose
-            # work produced the wrong shape can't be recorded COMPLETED/
-            # AWAITING_APPROVAL any more than one with unmet depends_on
-            # can. Dormant for every step that leaves output_schema at
-            # its {} default - which is every built-in template today.
-            if step.output_schema:
-                violations = step.validate_output(result)
-                if violations:
+            template = self.templates.get(instance.workflow_id)
+            step = template.get_step_by_id(step_id) if template else None
+
+            if step:
+                unmet = self._unmet_dependencies(instance, step)
+                if unmet:
                     instance.error = (
-                        f"Step '{step.name}' cannot be completed: output failed "
-                        f"its declared schema - {'; '.join(violations)}"
+                        f"Step '{step.name}' cannot be completed: depends on "
+                        f"{', '.join(unmet)}, which {'is' if len(unmet) == 1 else 'are'} not done yet"
                     )
                     self.save()
                     return False
 
-        instance.step_results[step_id] = result
-        instance.step_status[step_id] = (
-            StepStatus.AWAITING_APPROVAL if step and step.requires_approval else StepStatus.COMPLETED
-        )
-        # Clear a stale error from an earlier blocked/out-of-order attempt on
-        # this instance (same recovery pattern retry_blocked_step() already
-        # uses) - otherwise workflow status would keep showing a "cannot
-        # run: depends on X" message after the workflow has since made real,
-        # successful progress past that point, implying it's still blocked
-        # when it isn't.
-        instance.error = None
-        # retry_blocked_step() already resets instance.status back to
-        # IN_PROGRESS once its one path (a BLOCKED budget reservation) is
-        # resolved - but execute_step()'s OTHER escalation path (the decision
-        # engine/budget check inside the executor itself, set at the
-        # "escalated" branch below) sets instance.status = ESCALATED too, and
-        # until now nothing ever reset it back, on this path, no matter what
-        # happened next. Confirmed live: start a bug_fix instance, drain
-        # engineering's budget so the 'fix' step's execute_step() call
-        # escalates (status -> ESCALATED), top the budget back up, then call
-        # `workflow complete <id> fix` again directly - it genuinely
-        # re-executes and completes (step_status 'fix' -> 'completed'), but
-        # instance.status stayed 'escalated' forever after, even once every
-        # remaining step was completed the same way: get_next_step() refuses
-        # to run for a non-IN_PROGRESS instance (its own first line), so
-        # `workflow next` could never reach 'verify'/'deploy' again, and
-        # check_complete() below - gated on instance.status == IN_PROGRESS -
-        # could never fire either, so a workflow that finished every single
-        # step would still report status "escalated", not "completed". Any
-        # step completing for real is proof the instance isn't stuck any
-        # more, on either escalation path - same reasoning as the error-clear
-        # just above, extended to the status it was paired with.
-        if instance.status == WorkflowStatus.ESCALATED:
-            instance.status = WorkflowStatus.IN_PROGRESS
-        self.save()
-        # This step might be the last one the workflow needed - check_complete()
-        # is the only code that ever performs the in_progress -> completed
-        # transition, and nothing in production (main_v2.py's CLI, web_server.py's
-        # dashboard) ever called it; only tests did. Confirmed live before this
-        # fix: driving a two-step workflow end to end through get_next_step()/
-        # execute_step() - the exact path the CLI and dashboard use - left both
-        # steps COMPLETED but the instance permanently reporting status
-        # "in_progress" and completed_at None. Calling it here, right after the
-        # transition that could trigger it, makes this method's own docstring
-        # ("the authoritative state transition") actually true end to end.
-        self.check_complete(instance_id)
-        return True
+                # output_schema declares what a real result must contain -
+                # checked here, the one place every caller (execute_step(),
+                # a direct complete_step() call) ends up, so a step whose
+                # work produced the wrong shape can't be recorded COMPLETED/
+                # AWAITING_APPROVAL any more than one with unmet depends_on
+                # can. Dormant for every step that leaves output_schema at
+                # its {} default - which is every built-in template today.
+                if step.output_schema:
+                    violations = step.validate_output(result)
+                    if violations:
+                        instance.error = (
+                            f"Step '{step.name}' cannot be completed: output failed "
+                            f"its declared schema - {'; '.join(violations)}"
+                        )
+                        self.save()
+                        return False
+
+            instance.step_results[step_id] = result
+            instance.step_status[step_id] = (
+                StepStatus.AWAITING_APPROVAL if step and step.requires_approval else StepStatus.COMPLETED
+            )
+            # Clear a stale error from an earlier blocked/out-of-order attempt on
+            # this instance (same recovery pattern retry_blocked_step() already
+            # uses) - otherwise workflow status would keep showing a "cannot
+            # run: depends on X" message after the workflow has since made real,
+            # successful progress past that point, implying it's still blocked
+            # when it isn't.
+            instance.error = None
+            # retry_blocked_step() already resets instance.status back to
+            # IN_PROGRESS once its one path (a BLOCKED budget reservation) is
+            # resolved - but execute_step()'s OTHER escalation path (the decision
+            # engine/budget check inside the executor itself, set at the
+            # "escalated" branch below) sets instance.status = ESCALATED too, and
+            # until now nothing ever reset it back, on this path, no matter what
+            # happened next. Confirmed live: start a bug_fix instance, drain
+            # engineering's budget so the 'fix' step's execute_step() call
+            # escalates (status -> ESCALATED), top the budget back up, then call
+            # `workflow complete <id> fix` again directly - it genuinely
+            # re-executes and completes (step_status 'fix' -> 'completed'), but
+            # instance.status stayed 'escalated' forever after, even once every
+            # remaining step was completed the same way: get_next_step() refuses
+            # to run for a non-IN_PROGRESS instance (its own first line), so
+            # `workflow next` could never reach 'verify'/'deploy' again, and
+            # check_complete() below - gated on instance.status == IN_PROGRESS -
+            # could never fire either, so a workflow that finished every single
+            # step would still report status "escalated", not "completed". Any
+            # step completing for real is proof the instance isn't stuck any
+            # more, on either escalation path - same reasoning as the error-clear
+            # just above, extended to the status it was paired with.
+            if instance.status == WorkflowStatus.ESCALATED:
+                instance.status = WorkflowStatus.IN_PROGRESS
+            self.save()
+            # This step might be the last one the workflow needed - check_complete()
+            # is the only code that ever performs the in_progress -> completed
+            # transition, and nothing in production (main_v2.py's CLI, web_server.py's
+            # dashboard) ever called it; only tests did. Confirmed live before this
+            # fix: driving a two-step workflow end to end through get_next_step()/
+            # execute_step() - the exact path the CLI and dashboard use - left both
+            # steps COMPLETED but the instance permanently reporting status
+            # "in_progress" and completed_at None. Calling it here, right after the
+            # transition that could trigger it, makes this method's own docstring
+            # ("the authoritative state transition") actually true end to end.
+            self.check_complete(instance_id)
+            return True
 
     def execute_step(self, instance_id: str, step_id: str, executor) -> bool:
         """Run a step through an executor and mark it complete with the
@@ -413,82 +439,83 @@ class WorkflowEngine:
         call afterward - this only performs and records the work, it
         doesn't grant approval.
         """
-        instance = self.instances.get(instance_id)
-        if not instance:
-            return False
+        with self._lock:
+            instance = self.instances.get(instance_id)
+            if not instance:
+                return False
 
-        # Idempotent no-op for a step that's already done - without this,
-        # calling `workflow complete` again on the same step (e.g. a
-        # confused retry, or a double-click in some future UI) silently
-        # re-runs the department's task a second time: double billing,
-        # double workload/performance-metric increments, all through code
-        # that has no idea it's redoing already-completed work.
-        if instance.step_status.get(step_id) in (StepStatus.COMPLETED, StepStatus.APPROVED, StepStatus.AWAITING_APPROVAL):
-            return True
+            # Idempotent no-op for a step that's already done - without this,
+            # calling `workflow complete` again on the same step (e.g. a
+            # confused retry, or a double-click in some future UI) silently
+            # re-runs the department's task a second time: double billing,
+            # double workload/performance-metric increments, all through code
+            # that has no idea it's redoing already-completed work.
+            if instance.step_status.get(step_id) in (StepStatus.COMPLETED, StepStatus.APPROVED, StepStatus.AWAITING_APPROVAL):
+                return True
 
-        template = self.templates.get(instance.workflow_id)
-        step = template.get_step_by_id(step_id) if template else None
-        if not step:
-            return False
+            template = self.templates.get(instance.workflow_id)
+            step = template.get_step_by_id(step_id) if template else None
+            if not step:
+                return False
 
-        # Checked here too, before the executor ever runs - not just inside
-        # complete_step() below - so a step named ahead of its own
-        # depends_on doesn't still cost the department a real execution
-        # (budget charge, workload increment) for work that won't end up
-        # recorded as complete anyway.
-        unmet = self._unmet_dependencies(instance, step)
-        if unmet:
-            instance.error = (
-                f"Step '{step.name}' cannot run: depends on "
-                f"{', '.join(unmet)}, which {'is' if len(unmet) == 1 else 'are'} not done yet"
-            )
-            self.save()
-            return False
+            # Checked here too, before the executor ever runs - not just inside
+            # complete_step() below - so a step named ahead of its own
+            # depends_on doesn't still cost the department a real execution
+            # (budget charge, workload increment) for work that won't end up
+            # recorded as complete anyway.
+            unmet = self._unmet_dependencies(instance, step)
+            if unmet:
+                instance.error = (
+                    f"Step '{step.name}' cannot run: depends on "
+                    f"{', '.join(unmet)}, which {'is' if len(unmet) == 1 else 'are'} not done yet"
+                )
+                self.save()
+                return False
 
-        task_description = f"{step.name}: {step.description}" if step.description else step.name
-        # Same real identifier approve_step()'s own confirm_reservation()
-        # call already uses for this step's approval-gated charge - without
-        # this, the labor/llm_tokens charge execute() triggers here instead
-        # got a disconnected synthetic task_id, the same gap checkpoint
-        # 85's own fix closed for main_v2.py's submitted tasks.
-        result = executor.execute(step.owner_department, task_description, task_id=instance_id)
+            task_description = f"{step.name}: {step.description}" if step.description else step.name
+            # Same real identifier approve_step()'s own confirm_reservation()
+            # call already uses for this step's approval-gated charge - without
+            # this, the labor/llm_tokens charge execute() triggers here instead
+            # got a disconnected synthetic task_id, the same gap checkpoint
+            # 85's own fix closed for main_v2.py's submitted tasks.
+            result = executor.execute(step.owner_department, task_description, task_id=instance_id)
 
-        if result.get("status") == "escalated":
-            # The department declined the work (budget/capacity/decision
-            # engine) rather than doing it - recording this as COMPLETED
-            # (the old behavior) would silently let the workflow advance
-            # past a step nothing was actually done for. Store the result
-            # for visibility but leave the step's status as IN_PROGRESS,
-            # so get_next_step()'s already-in-progress check keeps handing
-            # this same step back instead of the workflow silently moving on.
-            #
-            # This comment described the intent since execute_step() was
-            # first added, but nothing here ever enforced it - a step is
-            # only ever actually IN_PROGRESS if get_next_step() happened to
-            # set it first, which neither of this method's two real callers
-            # (main_v2.py's `workflow complete <id> <step>`, the dashboard's
-            # matching "Complete Step" button - both name a step_id and call
-            # this directly, with no requirement to have called `workflow
-            # next` on it first) ever does. Confirmed live: calling this on
-            # a step still at its initial PENDING left it reading "pending"
-            # in `workflow status` even after a real execution attempt was
-            # made and a real result stored - indistinguishable from
-            # 'verify'/'deploy', two steps genuinely never touched. Setting
-            # both explicitly here, rather than trusting whatever the step
-            # already happened to be, makes the comment above actually true
-            # instead of true-if-you-got-here-a-certain-way; current_step
-            # mirrors the same field get_next_step()'s own BLOCKED branch
-            # already sets when IT stalls a step, so one escalated step is
-            # named the same way regardless of which path stalled it.
-            instance.step_status[step_id] = StepStatus.IN_PROGRESS
-            instance.current_step = step_id
-            instance.step_results[step_id] = result
-            instance.status = WorkflowStatus.ESCALATED
-            instance.error = f"Step '{step.name}' escalated: {result.get('analysis', '')}"
-            self.save()
-            return False
+            if result.get("status") == "escalated":
+                # The department declined the work (budget/capacity/decision
+                # engine) rather than doing it - recording this as COMPLETED
+                # (the old behavior) would silently let the workflow advance
+                # past a step nothing was actually done for. Store the result
+                # for visibility but leave the step's status as IN_PROGRESS,
+                # so get_next_step()'s already-in-progress check keeps handing
+                # this same step back instead of the workflow silently moving on.
+                #
+                # This comment described the intent since execute_step() was
+                # first added, but nothing here ever enforced it - a step is
+                # only ever actually IN_PROGRESS if get_next_step() happened to
+                # set it first, which neither of this method's two real callers
+                # (main_v2.py's `workflow complete <id> <step>`, the dashboard's
+                # matching "Complete Step" button - both name a step_id and call
+                # this directly, with no requirement to have called `workflow
+                # next` on it first) ever does. Confirmed live: calling this on
+                # a step still at its initial PENDING left it reading "pending"
+                # in `workflow status` even after a real execution attempt was
+                # made and a real result stored - indistinguishable from
+                # 'verify'/'deploy', two steps genuinely never touched. Setting
+                # both explicitly here, rather than trusting whatever the step
+                # already happened to be, makes the comment above actually true
+                # instead of true-if-you-got-here-a-certain-way; current_step
+                # mirrors the same field get_next_step()'s own BLOCKED branch
+                # already sets when IT stalls a step, so one escalated step is
+                # named the same way regardless of which path stalled it.
+                instance.step_status[step_id] = StepStatus.IN_PROGRESS
+                instance.current_step = step_id
+                instance.step_results[step_id] = result
+                instance.status = WorkflowStatus.ESCALATED
+                instance.error = f"Step '{step.name}' escalated: {result.get('analysis', '')}"
+                self.save()
+                return False
 
-        return self.complete_step(instance_id, step_id, result)
+            return self.complete_step(instance_id, step_id, result)
 
     @staticmethod
     def _budget_reference(instance_id: str, step_id: str) -> str:
@@ -532,81 +559,83 @@ class WorkflowEngine:
         behind approval_role="design_lead" was approved by a call that
         offered no identity whatsoever.
         """
-        instance = self.instances.get(instance_id)
-        if not instance:
-            return False, "Instance not found"
+        with self._lock:
+            instance = self.instances.get(instance_id)
+            if not instance:
+                return False, "Instance not found"
 
-        template = self.templates.get(instance.workflow_id)
-        step = template.get_step_by_id(step_id) if template else None
-        if not step or not step.requires_approval:
-            return False, f"Step '{step_id}' does not require approval"
+            template = self.templates.get(instance.workflow_id)
+            step = template.get_step_by_id(step_id) if template else None
+            if not step or not step.requires_approval:
+                return False, f"Step '{step_id}' does not require approval"
 
-        if not approver_id:
-            return False, f"Step '{step.name}' requires approval; no approver given"
-        if step.approval_role and not self._approver_qualifies(approver_id, step.approval_role):
-            return False, f"'{approver_id}' does not hold the required approval role '{step.approval_role}'"
+            if not approver_id:
+                return False, f"Step '{step.name}' requires approval; no approver given"
+            if step.approval_role and not self._approver_qualifies(approver_id, step.approval_role):
+                return False, f"'{approver_id}' does not hold the required approval role '{step.approval_role}'"
 
-        reference = self._budget_reference(instance_id, step_id)
+            reference = self._budget_reference(instance_id, step_id)
 
-        if approved:
-            instance.step_status[step_id] = StepStatus.APPROVED
-            if step.estimated_cost > 0:
-                self.budget_manager.confirm_reservation(
-                    step.budget_dept(), reference, category="workflow_step",
-                    description=step.name, task_id=instance_id
-                )
-        else:
-            instance.step_status[step_id] = StepStatus.REJECTED
-            instance.status = WorkflowStatus.PAUSED
-            instance.error = f"Step {step_id} rejected"
-            if step.estimated_cost > 0:
-                self.budget_manager.cancel_reservation(step.budget_dept(), reference)
+            if approved:
+                instance.step_status[step_id] = StepStatus.APPROVED
+                if step.estimated_cost > 0:
+                    self.budget_manager.confirm_reservation(
+                        step.budget_dept(), reference, category="workflow_step",
+                        description=step.name, task_id=instance_id
+                    )
+            else:
+                instance.step_status[step_id] = StepStatus.REJECTED
+                instance.status = WorkflowStatus.PAUSED
+                instance.error = f"Step {step_id} rejected"
+                if step.estimated_cost > 0:
+                    self.budget_manager.cancel_reservation(step.budget_dept(), reference)
 
-        self.save()
-        if approved:
-            # An approval-gated step reaches APPROVED here directly, never
-            # through complete_step() - so it needs its own check_complete()
-            # call for the same reason complete_step() now does (see its
-            # comment above). Without this, a workflow whose *last* step
-            # requires approval would complete the moment it's approved but
-            # keep reporting "in_progress" forever, same bug, different entry
-            # point. Only on approval - a rejection PAUSEs the instance, which
-            # can never be "complete".
-            self.check_complete(instance_id)
-        verb = "approved" if approved else "rejected"
-        return True, f"Step {step_id} {verb} by {approver_id}"
+            self.save()
+            if approved:
+                # An approval-gated step reaches APPROVED here directly, never
+                # through complete_step() - so it needs its own check_complete()
+                # call for the same reason complete_step() now does (see its
+                # comment above). Without this, a workflow whose *last* step
+                # requires approval would complete the moment it's approved but
+                # keep reporting "in_progress" forever, same bug, different entry
+                # point. Only on approval - a rejection PAUSEs the instance, which
+                # can never be "complete".
+                self.check_complete(instance_id)
+            verb = "approved" if approved else "rejected"
+            return True, f"Step {step_id} {verb} by {approver_id}"
 
     def retry_blocked_step(self, instance_id: str) -> Tuple[bool, str]:
         """Re-attempt a BLOCKED step's budget reservation - e.g. after the
         department's budget has been topped up for a new period. A step
         stays BLOCKED/the workflow stays ESCALATED forever otherwise; this
         is the only way out short of abandoning the instance."""
-        instance = self.instances.get(instance_id)
-        if not instance:
-            return False, "Instance not found"
+        with self._lock:
+            instance = self.instances.get(instance_id)
+            if not instance:
+                return False, "Instance not found"
 
-        step_id = instance.current_step
-        if not step_id or instance.step_status.get(step_id) != StepStatus.BLOCKED:
-            return False, "No blocked step to retry"
+            step_id = instance.current_step
+            if not step_id or instance.step_status.get(step_id) != StepStatus.BLOCKED:
+                return False, "No blocked step to retry"
 
-        template = self.templates.get(instance.workflow_id)
-        step = template.get_step_by_id(step_id) if template else None
-        if not step:
-            return False, "Step definition not found"
+            template = self.templates.get(instance.workflow_id)
+            step = template.get_step_by_id(step_id) if template else None
+            if not step:
+                return False, "Step definition not found"
 
-        department = step.budget_dept()
-        reference = self._budget_reference(instance_id, step_id)
-        reserved, reason = self.budget_manager.reserve_funds(department, reference, step.estimated_cost)
-        if not reserved:
-            instance.error = f"Step '{step.name}' still blocked: {reason}"
+            department = step.budget_dept()
+            reference = self._budget_reference(instance_id, step_id)
+            reserved, reason = self.budget_manager.reserve_funds(department, reference, step.estimated_cost)
+            if not reserved:
+                instance.error = f"Step '{step.name}' still blocked: {reason}"
+                self.save()
+                return False, reason
+
+            instance.step_status[step_id] = StepStatus.IN_PROGRESS
+            instance.status = WorkflowStatus.IN_PROGRESS
+            instance.error = None
             self.save()
-            return False, reason
-
-        instance.step_status[step_id] = StepStatus.IN_PROGRESS
-        instance.status = WorkflowStatus.IN_PROGRESS
-        instance.error = None
-        self.save()
-        return True, "Resumed"
+            return True, "Resumed"
 
     def get_next_step(self, instance_id: str) -> Optional[WorkflowStep]:
         """Get next step to execute. A step requiring approval with a non-zero
@@ -614,79 +643,82 @@ class WorkflowEngine:
         budget; if the department can't afford it, the step is blocked and the
         workflow escalates instead of silently proceeding into an approval gate
         no one can actually fund."""
-        instance = self.instances.get(instance_id)
-        if not instance or instance.status != WorkflowStatus.IN_PROGRESS:
-            return None
-
-        template = self.templates.get(instance.workflow_id)
-        if not template:
-            return None
-
-        completed = {
-            step_id for step_id, status in instance.step_status.items()
-            if status in [StepStatus.COMPLETED, StepStatus.APPROVED]
-        }
-
-        next_step = template.get_next_step(completed)
-        if not next_step:
-            return None
-
-        # Already advanced to (and, if it needed one, already holding its
-        # reservation) - just hand it back. Without this, a second call
-        # (e.g. a caller just re-checking status) would re-attempt the
-        # reservation for a step that already has one, and since the
-        # existing hold is already excluded from available(), that
-        # re-attempt fails and wrongly blocks a perfectly fine step.
-        # AWAITING_APPROVAL belongs here too: the step's work is already
-        # done and its budget (if any) already held - get_next_step() just
-        # needs to keep reporting it as the current step until approve_step()
-        # resolves it, not re-reserve funds against the same reference.
-        if instance.step_status.get(next_step.step_id) in (StepStatus.IN_PROGRESS, StepStatus.AWAITING_APPROVAL):
-            return next_step
-
-        if next_step.requires_approval and next_step.estimated_cost > 0:
-            department = next_step.budget_dept()
-            self.budget_manager.ensure_allocated(department, DepartmentManager.get_monthly_budget(department))
-            reference = self._budget_reference(instance_id, next_step.step_id)
-            reserved, reason = self.budget_manager.reserve_funds(department, reference, next_step.estimated_cost)
-            if not reserved:
-                instance.current_step = next_step.step_id
-                instance.step_status[next_step.step_id] = StepStatus.BLOCKED
-                instance.status = WorkflowStatus.ESCALATED
-                instance.error = f"Step '{next_step.name}' blocked: {reason}"
-                self.save()
+        with self._lock:
+            instance = self.instances.get(instance_id)
+            if not instance or instance.status != WorkflowStatus.IN_PROGRESS:
                 return None
 
-        instance.current_step = next_step.step_id
-        instance.step_status[next_step.step_id] = StepStatus.IN_PROGRESS
-        self.save()
+            template = self.templates.get(instance.workflow_id)
+            if not template:
+                return None
 
-        return next_step
+            completed = {
+                step_id for step_id, status in instance.step_status.items()
+                if status in [StepStatus.COMPLETED, StepStatus.APPROVED]
+            }
+
+            next_step = template.get_next_step(completed)
+            if not next_step:
+                return None
+
+            # Already advanced to (and, if it needed one, already holding its
+            # reservation) - just hand it back. Without this, a second call
+            # (e.g. a caller just re-checking status) would re-attempt the
+            # reservation for a step that already has one, and since the
+            # existing hold is already excluded from available(), that
+            # re-attempt fails and wrongly blocks a perfectly fine step.
+            # AWAITING_APPROVAL belongs here too: the step's work is already
+            # done and its budget (if any) already held - get_next_step() just
+            # needs to keep reporting it as the current step until approve_step()
+            # resolves it, not re-reserve funds against the same reference.
+            if instance.step_status.get(next_step.step_id) in (StepStatus.IN_PROGRESS, StepStatus.AWAITING_APPROVAL):
+                return next_step
+
+            if next_step.requires_approval and next_step.estimated_cost > 0:
+                department = next_step.budget_dept()
+                self.budget_manager.ensure_allocated(department, DepartmentManager.get_monthly_budget(department))
+                reference = self._budget_reference(instance_id, next_step.step_id)
+                reserved, reason = self.budget_manager.reserve_funds(department, reference, next_step.estimated_cost)
+                if not reserved:
+                    instance.current_step = next_step.step_id
+                    instance.step_status[next_step.step_id] = StepStatus.BLOCKED
+                    instance.status = WorkflowStatus.ESCALATED
+                    instance.error = f"Step '{next_step.name}' blocked: {reason}"
+                    self.save()
+                    return None
+
+            instance.current_step = next_step.step_id
+            instance.step_status[next_step.step_id] = StepStatus.IN_PROGRESS
+            self.save()
+
+            return next_step
 
     def check_complete(self, instance_id: str) -> bool:
         """Check if workflow is complete."""
-        instance = self.instances.get(instance_id)
-        if not instance:
-            return False
+        with self._lock:
+            instance = self.instances.get(instance_id)
+            if not instance:
+                return False
 
-        if instance.status == WorkflowStatus.IN_PROGRESS:
-            # Check if all steps are complete
-            all_done = all(
-                status in [StepStatus.COMPLETED, StepStatus.APPROVED]
-                for status in instance.step_status.values()
-            )
+            if instance.status == WorkflowStatus.IN_PROGRESS:
+                # Check if all steps are complete
+                all_done = all(
+                    status in [StepStatus.COMPLETED, StepStatus.APPROVED]
+                    for status in instance.step_status.values()
+                )
 
-            if all_done:
-                instance.status = WorkflowStatus.COMPLETED
-                instance.completed_at = datetime.utcnow().isoformat()
-                self.save()
-                return True
+                if all_done:
+                    instance.status = WorkflowStatus.COMPLETED
+                    instance.completed_at = datetime.utcnow().isoformat()
+                    self.save()
+                    return True
 
-        return instance.is_complete()
+            return instance.is_complete()
 
     def get_instance(self, instance_id: str) -> Optional[WorkflowInstance]:
         """Retrieve workflow instance."""
-        return self.instances.get(instance_id)
+        with self._lock:
+            return self.instances.get(instance_id)
 
     def list_instances(self) -> List[WorkflowInstance]:
         """Every known instance, newest first. Instances carry no explicit
@@ -695,38 +727,40 @@ class WorkflowEngine:
         find an instance_id at all was to already have one (printed once, at
         `workflow start` time): there was no "list" in either the CLI or the
         web layer, just per-id lookups."""
-        return sorted(self.instances.values(), key=lambda i: i.created_at, reverse=True)
+        with self._lock:
+            return sorted(self.instances.values(), key=lambda i: i.created_at, reverse=True)
 
     def get_status(self, instance_id: str) -> Optional[Dict[str, Any]]:
         """Get workflow status report."""
-        instance = self.instances.get(instance_id)
-        if not instance:
-            return None
+        with self._lock:
+            instance = self.instances.get(instance_id)
+            if not instance:
+                return None
 
-        return {
-            "instance_id": instance.instance_id,
-            "workflow_name": instance.workflow_name,
-            "status": instance.status.value,
-            "progress": instance.get_progress(),
-            "current_step": instance.current_step,
-            "step_statuses": {k: v.value for k, v in instance.step_status.items()},
-            # Every step execution's real result (summary, quality_score,
-            # token_cost, ... - the same dict TaskExecutor.execute() returns
-            # for a submitted task) has always been persisted into
-            # instance.step_results (complete_step()/execute_step() above,
-            # round-tripped by save()/load()), but this dict - the one
-            # surface main_v2.py's `workflow status` CLI command, the
-            # dashboard's workflow cards, and /api/workflows both read -
-            # never included it. Once the one-shot print inside
-            # workflow_complete() (main_v2.py) scrolled past, a step's own
-            # result was invisible everywhere else, forever, even though it
-            # was sitting on disk the whole time.
-            "step_results": instance.step_results,
-            "error": instance.error,
-            "created_at": instance.created_at,
-            "started_at": instance.started_at,
-            "completed_at": instance.completed_at
-        }
+            return {
+                "instance_id": instance.instance_id,
+                "workflow_name": instance.workflow_name,
+                "status": instance.status.value,
+                "progress": instance.get_progress(),
+                "current_step": instance.current_step,
+                "step_statuses": {k: v.value for k, v in instance.step_status.items()},
+                # Every step execution's real result (summary, quality_score,
+                # token_cost, ... - the same dict TaskExecutor.execute() returns
+                # for a submitted task) has always been persisted into
+                # instance.step_results (complete_step()/execute_step() above,
+                # round-tripped by save()/load()), but this dict - the one
+                # surface main_v2.py's `workflow status` CLI command, the
+                # dashboard's workflow cards, and /api/workflows both read -
+                # never included it. Once the one-shot print inside
+                # workflow_complete() (main_v2.py) scrolled past, a step's own
+                # result was invisible everywhere else, forever, even though it
+                # was sitting on disk the whole time.
+                "step_results": instance.step_results,
+                "error": instance.error,
+                "created_at": instance.created_at,
+                "started_at": instance.started_at,
+                "completed_at": instance.completed_at
+            }
 
 
 # Global workflow engine
