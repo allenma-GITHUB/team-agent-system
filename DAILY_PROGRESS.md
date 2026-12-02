@@ -1,3 +1,129 @@
+# Daily Progress Report - December 2, 2026
+
+## 🐛 CHECKPOINT 115: CHECKPOINT 114'S FLAGGED INSTANCE_ID COLLISION - FIXED, THE MORE SEVERE BUG LEFT STANDING YESTERDAY
+
+Session opened detached from `refs/heads/main`, one commit ahead of the
+locally-cached `main` ref (same recurring container quirk checkpoints
+107-114 each hit). `git fetch origin main` confirmed `origin/main` was
+already at `HEAD`'s commit (`b5bdce0`, checkpoint 114) - nothing lost or
+unpushed, just a stale local ref. Fast-forwarded `main` to it and moved
+on. Ran the full 98-file suite before starting new work - all green.
+Restored the two seed files the run dirtied afterward.
+
+### 🔎 Proven live before touching anything
+
+Picked up the one concrete, actionable item checkpoint 114 left open:
+`WorkflowTemplate.create_instance()`'s instance_id scheme,
+`f"{workflow_id}_{int(time.time())}_{id(input_data) % 10000}"`, collides
+on nearly every call in a tight loop because `int(time.time())` barely
+advances and CPython's allocator reuses the same address for same-sized,
+short-lived dict objects, making `id(input_data) % 10000` repeat too.
+
+Reproduced it myself before changing anything, independent of checkpoint
+114's own numbers: 2,000 consecutive single-threaded
+`template.create_instance({"n": i})` calls on one template produced
+**1,933 colliding ids out of 2,000** (96.65%), only 67 distinct ids total.
+Zero concurrency involved - this is a correctness bug in the id scheme
+itself, not a race. Each collision means
+`WorkflowEngine.instances[instance.instance_id] = instance` (in
+`create_instance()`) silently overwrites a different, unrelated
+`WorkflowInstance` - the started/in-progress one that happened to land on
+the same id a moment earlier - with no exception, no error field, and
+nothing in `workflow status` to say it happened. This is the project's
+own signature failure mode (work silently recorded as something it isn't)
+applied to workflow instances specifically.
+
+### 🔧 Fix
+
+Replaced the id scheme in `WorkflowTemplate.create_instance()`
+(`workflows.py`) with `f"{self.workflow_id}_{uuid.uuid4().hex}"`. Kept the
+`workflow_id` prefix (nothing in the codebase parses an instance_id to
+recover it, but it's what every log line, CLI message, and the dashboard
+show, so dropping it would be a readability regression for no reason);
+replaced the collision-prone timestamp+`id()` suffix with a full
+`uuid.uuid4().hex` (32 hex chars, 122 bits of randomness) instead of a
+truncated version or a per-template monotonic counter - a counter reset
+to 0 on every fresh process (templates are never persisted, per
+`WorkflowEngine`'s own docstring) could still collide with an
+already-on-disk id loaded from a prior process run at the same wall-clock
+second; `uuid4` has no such cross-process edge case to reason about.
+`time` import removed from `workflows.py` - nothing else in the file used
+it.
+
+No behavior change to anything that reads an instance_id as an opaque
+string (every CLI command, `web_server.py`'s routes, and
+`_budget_reference()`'s `f"wf:{instance_id}:{step_id}"` all just pass it
+through) - the only user-visible difference is the id's own format, e.g.
+`bug_fix_1701...4521` (timestamp_shortint) becomes
+`bug_fix_a0bdb65f3e244385bf9099f728d24453` (uuid hex). Flagged here per
+CLAUDE.md's "say when behavior changes" rule even though no decision
+logic changes: anything that stored or displayed an old-format id for
+comparison (none found in this codebase) would need updating.
+
+### 🧪 Validation
+
+New `tests/test_workflow_instance_id_uniqueness.py`, 2 tests: (1) the
+exact tight-loop shape that proved the bug live - 2,000 single-threaded
+`create_instance()` calls on one template, asserting zero collisions; (2)
+500 instances created back-to-back through the real
+`WorkflowEngine.create_instance()` path, asserting all 500 remain in
+`self.instances` with their own distinct `input_data` intact (the actual
+failure mode a collision causes, one level up from the raw id check).
+
+Confirmed the test actually catches the regression: temporarily reverted
+`workflows.py` to the old id scheme (`git stash`) and re-ran the new test
+file - test 1 failed immediately and deterministically with "1932/2000
+calls produced a colliding instance_id" (no flakiness caveat needed here,
+unlike the save()-race tests - this bug reproduces on every single run,
+with no threading involved). `git stash pop` restored the fix; both tests
+then passed twice back-to-back. Full `tests/test_*.py` suite (99 files
+including the new one) run twice back-to-back - all green both times.
+`python3 -m py_compile` clean on `workflows.py`, `main_v2.py`,
+`web_server.py`, and `task_executor_v2.py`. Exercised the real CLI
+end-to-end in two isolated temp dirs (`workflow start` against the
+`bug_fix` template with the mock provider, then `workflow status` on the
+returned instance id) - instance ids now come back in the new
+`{workflow_id}_{uuid_hex}` format, `workflow status` shows the instance
+correctly persisted and retrievable by that id. Restored
+`data/agent_states.json`/`data/performance_metrics.json` and removed
+every generated `data/budgets.json`/`data/workflows.json` after every run,
+per CLAUDE.md.
+
+### Behavior change: id format only (see Fix section) - no decision-logic change
+
+Every instance_id is now a `{workflow_id}_{uuid4_hex}` string instead of
+`{workflow_id}_{unix_timestamp}_{id_mod_10000}`. Nothing in this codebase
+parses or compares instance_id formats, so this has no behavioral effect
+beyond the string's own shape in logs/CLI/dashboard output.
+
+### 📝 Next Steps
+
+- **Closed this session**: `WorkflowTemplate.create_instance()`'s
+  instance_id collision bug, flagged by checkpoint 114 - confirmed live
+  independently (96.65% collision rate over 2,000 calls) and fixed with
+  `uuid.uuid4()`.
+- All standing policy-question items from checkpoints 42-114's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_100k`,
+  `agent_decisions.py:57`'s task-id mismatch, `customer_satisfaction`,
+  `EventBus.subscribe()` zero subscribers, `WorkflowStep.input_schema`/
+  `timeout_minutes`/`retry_on_failure`/`max_retries`, `AgentProfile.
+  capabilities`, `core.py`'s `agent_registry`/`skill_registry`,
+  `OrganizationDecisionMaker`, `departments.py`'s `create_department()`/
+  `list_departments()`, the weekly-hours accumulator, `main_v2.run_agent()`'s
+  injection point, `rollover_forfeiture_threshold`'s hardcoded default, the
+  three workflow templates' unapprovable `design_lead`/`ceo`/`tech_lead`
+  `approval_role`s, `DecisionResult.decision`'s dead `"reject"` branch,
+  `web_server.py`'s `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note, the
+  negation-handling residual limits, `task_executor_v2.py:570`'s dead
+  `quality_score = 0.0` initializer, and checkpoint 109's resurfaced
+  `can_execute()` `skill_level < 4` skill-gap-bypass policy question) -
+  unchanged, still open. The skill_level gate remains the most actionable
+  owner decision pending.
+
+---
+
 # Daily Progress Report - December 1, 2026
 
 ## 🐛 CHECKPOINT 114: CHECKPOINT 113'S FLAGGED "LIKELY SIBLING" CONFIRMED LIVE - WORKFLOWENGINE.SAVE() RACES THE SAME WAY, PLUS A SEPARATE, MORE SEVERE INSTANCE_ID COLLISION BUG FOUND WHILE PROVING IT
