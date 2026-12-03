@@ -1,3 +1,194 @@
+# Daily Progress Report - December 3, 2026
+
+## 📉 CHECKPOINT 116: CHECKPOINT 94'S "COULD BE NICER, NOT PROVABLY WRONG" VERDICT ON `get_quality_trend()` DIDN'T HOLD AT THE ONE POINT IT NEVER TRIED
+
+Session opened on `main` already in sync with `origin/main` at `ff48c49`
+(checkpoint 115) - no detached-HEAD reconciliation needed this time. Ran
+the full 103-file suite before starting new work - all green. Restored
+the two seed files the run dirtied afterward.
+
+### 🔎 Proven live before touching anything
+
+Spent a long first pass ruling out several candidates before finding one
+that actually held up - recorded honestly rather than skipped:
+
+- `strategy.py`'s `StrategicPlanner.apply_reallocations()` mutates
+  `DepartmentBudget.allocated` directly (`from_budget.allocated -=
+  amount` / `to_budget.allocated += amount`), bypassing `BudgetManager`'s
+  `_lock` entirely - the one place in the repo outside `budgets.py`
+  itself that touches `.allocated` without it. Structurally identical to
+  the checkpoints 113/114 bug family, but unlike those, it has no live
+  concurrent caller today: it's only reachable from `main_v2.py`'s
+  single-threaded `strategy --apply` CLI command, never from
+  `execute_parallel()`'s `ThreadPoolExecutor` or `web_server.py`'s
+  threaded routes (which only call the read-only `propose_reallocations()`
+  via `/api/strategy`). Per CLAUDE.md's "prove the defect before fixing
+  it," left alone - a latent risk if a future caller ever runs it
+  concurrently with budget mutations, not a demonstrated one today.
+- Re-examined the long-standing "three workflow templates' unapprovable
+  `design_lead`/`ceo`/`tech_lead` `approval_role`s" Next Steps item,
+  since `design_lead` doesn't match `task_executor_v2.py`'s real
+  `f"{department}_head"` agent-id convention (the design department's
+  real head is `design_head`). Checked `DAILY_PROGRESS.md` before
+  touching anything: checkpoint ~42's own history (search `design_lead`)
+  shows this is a known, deliberate fork between two identity schemes -
+  the old seed-data identities (`design_lead`/`eng_lead`/`ceo`, still
+  what `data/agent_states.json`'s tracked seed and the approval system
+  were built against) and the newer `config.json` `{department}_head`
+  identities `task_executor_v2.py` actually constructs at runtime - and
+  was explicitly left as an owner policy question ("should these special
+  roles get a real construction path, or should approval route through
+  real department heads?"), not a bug to settle inside a refactor. Not
+  touched here either.
+
+A background research fork then surveyed `agent_decisions.py`,
+`performance.py`, `departments.py`'s remaining functions, `web_server.py`'s
+payload builders, and `llm_provider.py` for a fresh, non-policy defect.
+It surfaced `performance.py`'s `AgentMetrics.get_quality_trend()` with an
+important caveat attached: checkpoint 94's own research fork had already
+examined this exact function and ruled it "dampens the trend signal in a
+narrow band, but no constructed case flipped its direction vs. the true
+signal - 'could be nicer,' not provably wrong" - left alone.
+
+Checked whether that verdict actually covered the case the new fork built.
+It didn't. `get_quality_trend(window=5)`'s pre-fix code: `older =
+self.quality_scores[-window*2:-window] if len(...) >= window*2 else
+self.quality_scores[:window]`. Checkpoint 94's fork evidently tested the
+`window < total < window*2` band, where `recent` (`scores[-window:]`) and
+the fallback `older` (`scores[:window]`) *partially* overlap - the
+dampening they described and correctly judged non-provable. Nobody had
+constructed the exact boundary, `total == window`. At that one count,
+`scores[:window]` and `scores[-window:]` aren't overlapping - they're
+*identical*, the entire history on both sides. `recent_avg == older_avg`
+by construction, every time, regardless of what those `window` scores
+actually are. That's not damping, it's total signal elimination, and it
+lands exactly on the one count where this method stops returning
+`"insufficient_data"` and starts being trusted by
+`get_recommendations()`'s `quality_decline` check (wired in since an
+earlier checkpoint - confirmed still the only caller via
+`grep -rn "get_quality_trend"`).
+
+Confirmed live, direct import, no mocking:
+
+```
+quality_scores = [5.0, 4.0, 3.0, 2.0, 1.0]   # as unambiguous a decline as five numbers can be
+get_quality_trend() -> (0.0, 'stable')
+```
+
+A textbook monotonic 5->1 decline read "stable." End to end through the
+real consumer: `PerformanceAnalytics.get_recommendations()` on an agent
+with exactly these five scores returns zero `quality_decline`
+recommendations - the exact gap checkpoint 94 was specifically checking
+for ("no constructed case flipped direction") and didn't find, because it
+never built this count.
+
+### 🔧 Fix
+
+**`performance.py` `AgentMetrics.get_quality_trend()`**: the
+"insufficient data" cutoff is now `len(self.quality_scores) < window + 1`,
+not `< window` - you need at least one score *before* the recent window
+to have any older reference point to compare against at all; at exactly
+`window` scores there is no "before" yet. And whenever there's less than
+a full second window of history (`window < total < window*2`), `older`
+now draws only from `self.quality_scores[:-window]` (strictly everything
+before `recent`) instead of `self.quality_scores[:window]` - so the two
+windows can never overlap at *any* count, not just not-identically-overlap
+at the one boundary this session's repro targeted. The `total >= window*2`
+branch (full, disjoint double window) is byte-for-byte unchanged - the
+existing 10-score regression fixture in
+`tests/test_quality_trend_recommendation.py` still reads the identical
+`-1.76 "declining"` it always has.
+
+No change to `_compute_metrics()`, `update()`, any other
+`AgentMetrics`/`DepartmentMetrics`/`SystemMetrics` field, or any other
+`get_recommendations()` check (`training_needed`, `over_capacity`,
+`budget_risk`, etc.) - this is a one-method fix, scoped to the single
+boundary condition that was wrong.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+An agent with exactly `window` (5) recorded tasks now reads
+`"insufficient_data"` instead of a guaranteed-false `"stable"` - one task
+later than before. This delays `quality_decline`'s first possible firing
+by exactly one task per agent; it does not change anything about agents
+with 6+ or fewer-than-5 recorded tasks, and does not change what
+`avg_quality`/`success_rate`/any other metric reports.
+
+### 🧪 Validation
+
+New `tests/test_quality_trend_window_boundary.py`, 6 tests: (1) exactly
+`window` monotonic-decline scores now read `insufficient_data`, not the
+old guaranteed-false `stable`; (2)/(3) `window + 1` scores correctly read
+`declining`/`improving` once a real older reference point exists; (4)
+fewer than `window` scores still read `insufficient_data` (unchanged);
+(5) the existing 10-score (`window*2`) fixture is byte-identical to
+before (`-1.76 declining`); (6) the real consumer,
+`get_recommendations()`, stays silent at exactly `window` tasks and fires
+`quality_decline` once a 6th real task confirms the decline.
+
+Confirmed the fix actually catches the regression: `git stash`'d
+`performance.py` back to the pre-fix version and re-ran the new test file
+directly - test 1 failed immediately and deterministically
+(`AssertionError` on `direction == "insufficient_data"`, got `"stable"`).
+`git stash pop` restored the fix; ran the full file again, twice
+back-to-back, both green with identical output. Ran the full
+`tests/test_*.py` suite (104 files including the new one) twice
+back-to-back - all green both times. `python3 -m py_compile` clean on
+`performance.py` and the new test file;
+`import main_v2, agent_decisions, agent_state, task_executor_v2,
+workflows, web_server, budgets, departments, performance, core, strategy,
+tools, llm_provider, visualization` clean. Exercised the real
+`PerformanceAnalytics` end-to-end in an isolated temp directory (not just
+the unit-level `AgentMetrics`): recorded 5 declining real tasks for
+`engineering_head` through `record_task()`, confirmed `generate_report()`
+and `get_recommendations()` both stay silent at exactly 5, then recorded
+a 6th and confirmed `quality_decline` fires with the real report text.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed every generated `data/budgets.json`/`data/workflows.json` after
+every run, per CLAUDE.md.
+
+### 📝 Next Steps
+
+- **Closed this session**: `performance.py`'s `AgentMetrics.
+  get_quality_trend()` guaranteed-`"stable"` reading at exactly `window`
+  total scores - a narrower, previously-untested instance of the
+  overlapping-window family checkpoint 94 had already looked at and
+  (correctly, for the band it tested) ruled non-provable. Fixed so the
+  recent/older windows never overlap at any count.
+- **Recorded, not fixed, two candidates checked this session**:
+  `strategy.py`'s `StrategicPlanner.apply_reallocations()` bypasses
+  `BudgetManager`'s lock when mutating `.allocated` directly - a real
+  structural anomaly with no live concurrent caller today (see above); a
+  future session should re-check this the moment `apply_reallocations()`/
+  `rebalance()` ever gains a caller reachable from `execute_parallel()`'s
+  worker threads or a web route, the same way checkpoint 113 proved the
+  save()-race family live. And the `design_lead`/`ceo`/`tech_lead`
+  approval-role identity fork (old seed-data ids vs. new
+  `{department}_head` ids) - confirmed still exactly the policy question
+  checkpoint 42/101's own history already named, not reopened.
+- All other standing policy-question items from checkpoints 42-115's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork (re-confirmed above, still open),
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split (intentional, unchanged),
+  `rank_candidate()`'s `workload_factor` ranking-quality note,
+  `departments.py`'s `get_staff_count()`/`get_staff_range()`
+  band-mismatch note, the negation-handling residual limits, and
+  checkpoint 109's resurfaced `can_execute()` `skill_level < 4`
+  skill-gap-bypass policy question) - unchanged, still open. The
+  skill_level gate remains the most actionable owner decision pending.
+
+---
+
 # Daily Progress Report - December 2, 2026
 
 ## 🐛 CHECKPOINT 115: CHECKPOINT 114'S FLAGGED INSTANCE_ID COLLISION - FIXED, THE MORE SEVERE BUG LEFT STANDING YESTERDAY

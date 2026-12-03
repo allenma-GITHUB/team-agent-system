@@ -63,12 +63,33 @@ class AgentMetrics:
             self.success_rate = (self.tasks_completed - self.error_count) / self.tasks_completed
 
     def get_quality_trend(self, window: int = 5) -> Tuple[float, str]:
-        """Get recent quality trend (last N tasks)."""
-        if len(self.quality_scores) < window:
+        """Get recent quality trend: the last `window` scores vs. whatever
+        came before them.
+
+        Requires more than `window` scores, not merely `window` of them.
+        At exactly `window` total scores there is no "before" - `recent`
+        would be the entire history, so the old `< window` cutoff let
+        `older` fall back to `self.quality_scores[:window]`, which at that
+        exact count is the *same* `window` elements as `recent`. That's not
+        a dampened signal, it's a guaranteed-identical one: recent_avg ==
+        older_avg by construction, so a textbook monotonic decline (e.g.
+        5,4,3,2,1) read "stable" right at the one moment this method first
+        stops returning "insufficient_data" and starts being trusted by
+        get_recommendations()'s quality_decline check. Confirmed live
+        before this fix (see tests/test_quality_trend_window_boundary.py).
+
+        Below `window*2` total scores there still isn't a full second
+        window of history, but `older` now only ever draws from scores
+        strictly before `recent` (`scores[:-window]`), never from scores
+        `recent` already includes - so the two windows can no longer
+        overlap at all, at any count. At `window*2` or above, both windows
+        are full and disjoint, same as before."""
+        if len(self.quality_scores) < window + 1:
             return 0.0, "insufficient_data"
 
         recent = self.quality_scores[-window:]
-        older = self.quality_scores[-window*2:-window] if len(self.quality_scores) >= window*2 else self.quality_scores[:window]
+        older = (self.quality_scores[-window*2:-window] if len(self.quality_scores) >= window*2
+                 else self.quality_scores[:-window])
 
         recent_avg = statistics.mean(recent)
         older_avg = statistics.mean(older) if older else recent_avg
