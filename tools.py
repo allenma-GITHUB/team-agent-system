@@ -269,7 +269,7 @@ def build_readonly_registry(budgets=None, capacity=None,
 
     def get_department_capacity(department: str) -> Dict[str, Any]:
         snapshot = capacity.snapshot(department)
-        return {
+        payload = {
             "department": department,
             "agent_count": snapshot.agent_count,
             "total_capacity": snapshot.total_capacity,
@@ -277,6 +277,27 @@ def build_readonly_registry(budgets=None, capacity=None,
             "slack": snapshot.slack(),
             "utilization_pct": round(snapshot.utilization_pct() * 100, 1),
         }
+        if snapshot.agent_count == 0:
+            # CapacityManager.snapshot() has no concept of "unknown department" -
+            # it just sums over whatever agents happen to have this string in
+            # their profile.department, so a typo'd or hallucinated name comes
+            # back with the exact same all-zero shape as a real, legitimately
+            # unstaffed department: 0 capacity, 0 workload, slack 0, 0.0%
+            # utilization. get_department_budget already discloses this same
+            # situation via its "note" field (see below); this tool had no
+            # equivalent signal at all, so a model reading a confident-looking
+            # zero snapshot had no way to tell "this department doesn't exist"
+            # from "this department exists and is simply idle" - the same
+            # fabricated-confidence shape this project's agent-facing tools
+            # exist to avoid (see module docstring).
+            payload["note"] = (
+                "No agents are registered under this department name. This may "
+                "mean the name is misspelled or doesn't exist, or that a real "
+                "department simply has no staff yet - use list_departments to "
+                "see the real department names before treating this as 'zero "
+                "capacity used'."
+            )
+        return payload
 
     def list_departments() -> Dict[str, Any]:
         return {"departments": DepartmentManager.get_departments()}

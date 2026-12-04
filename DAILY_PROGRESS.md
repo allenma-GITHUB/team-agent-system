@@ -1,3 +1,192 @@
+# Daily Progress Report - December 4, 2026
+
+## 🔎 CHECKPOINT 117: `get_department_capacity()` HAD NO WAY TO TELL A MODEL "THIS DEPARTMENT DOESN'T EXIST" FROM "THIS DEPARTMENT EXISTS AND IS SIMPLY IDLE"
+
+Session opened on `main` already in sync with `origin/main` at `e66ae54`
+(checkpoint 116). Ran the full 104-file suite before starting new work -
+all green. Restored the two seed files afterward.
+
+### 🔎 Proven live before touching anything
+
+Audited `tools.py` end to end - the agent-facing read-only tool layer,
+under-covered relative to its size and security sensitivity (29 prior
+`DAILY_PROGRESS.md` mentions for 376 lines, one of the lowest coverage
+ratios in the codebase) - looking specifically for the asymmetry that
+`build_delegation_tool()`'s own docstring already names as the thing to
+avoid: a model getting a silent, plausible-looking wrong answer instead
+of an immediately correctable error.
+
+Found it one function over. `delegate_to` validates its `department`
+argument against `DepartmentManager.get_departments()` and raises a
+named `"Unknown department"` error for a typo or a hallucinated name -
+exactly the guard its own docstring says exists "so a model gets an
+immediately correctable error rather than a silent ... much later."
+`get_department_budget` and `get_department_capacity`, the two read-only
+lookup tools right next to it in the same file, have no such guard.
+
+Confirmed live, direct `ToolRegistry.execute()` calls, no mocking:
+
+```
+registry.execute("get_department_capacity", {"department": "enginering"})
+-> ok=True {"department": "enginering", "agent_count": 0, "total_capacity": 0,
+            "current_workload": 0, "slack": 0, "utilization_pct": 0.0}
+registry.execute("get_department_capacity", {"department": "Engineering"})
+-> ok=True {same all-zero shape}
+registry.execute("get_department_capacity", {"department": "nonexistent_dept"})
+-> ok=True {same all-zero shape}
+```
+
+Every one of those returns `ok=True` and a fully-populated, confident
+JSON payload - indistinguishable from the shape a real, legitimately
+idle department would return. `get_department_budget` already has an
+honesty mechanism for the analogous situation: when `budgets.get_budget()`
+returns `None`, the tool reports `"allocated": null` plus a `"note"` -
+`"No budget has been allocated for this department yet."` -
+`get_department_capacity` had no equivalent field under any condition;
+it is the only handler in `tools.py` that never emits a `"note"` at all
+(`get_department_budget` has one, `list_tasks` has two - absent file,
+truncation).
+
+Checked whether validating against `DepartmentManager.get_departments()`
+the same way `delegate_to` does would be the right fix, and confirmed it
+would not: `build_readonly_registry()` takes injected `budgets`/`capacity`
+managers precisely so tests can use isolated, synthetic department
+namespaces (`tests/test_tools.py`'s own `"qa_tools_eng"`, not a real
+`config.json` department) without touching `data/*.json` - unlike
+`delegate_to`, which always targets a real agent and therefore must be
+constrained to real department names. Validating the read-only lookups
+against the global department list would reject that entire
+dependency-injection pattern across the test suite for no real safety
+gain, since these two tools never route to a live agent - they only
+report state.
+
+### 🔧 Fix
+
+**`tools.py`'s `get_department_capacity()`**: when `CapacitySnapshot.
+agent_count == 0`, the payload now carries a `"note"` saying no agents
+are registered under that name and pointing at `list_departments` -
+honest rather than silent, the same style `get_department_budget` and
+`list_tasks` already use elsewhere in this file. The note fires on *any*
+zero-agent reading, real department or not - the data model genuinely
+cannot distinguish the two cases (`CapacityManager.snapshot()` just sums
+over agents whose `profile.department` matches the string), so the tool
+does not pretend to a certainty it doesn't have. No change to
+`CapacitySnapshot`, `CapacityManager`, or any numeric field this or any
+other caller reads - `task_executor_v2.py`'s `_effective_staff_count()`
+and every other direct `CapacitySnapshot` consumer are untouched; this is
+scoped to the one dict this one tool handler builds.
+
+No change to `get_department_budget` - its existing `"note"` already
+covers the analogous case honestly, as confirmed in validation below.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+`get_department_capacity`'s JSON payload now sometimes carries an extra
+`"note"` key it never did before. Every existing numeric field
+(`agent_count`, `total_capacity`, `current_workload`, `slack`,
+`utilization_pct`) is byte-for-byte unchanged in every case - this is an
+additive disclosure, not a value change, and only appears when
+`agent_count == 0`.
+
+### 🧪 Validation
+
+New `tests/test_capacity_tool_unknown_department_note.py`, 4 tests: (1)
+three hallucinated/typo'd department names against a registry with one
+real, staffed department all get the note; (2) the real staffed
+department's reading has no spurious note (regression guard against the
+fix contaminating a clean reading); (3) a real-but-currently-unstaffed
+department also gets the note, pinning that this is honest disclosure
+of genuine ambiguity, not an error code for "known bad input"; (4)
+`get_department_budget` is unaffected by this change.
+
+Confirmed the test catches the regression: `git stash`'d `tools.py`
+back to the pre-fix version and re-ran the new file directly - failed
+immediately and deterministically (`AssertionError: no disclosure for
+hallucinated department 'Qa_Tools_Eng'`). `git stash pop` restored the
+fix; ran the file again, twice back-to-back, both green with identical
+output. Ran the full `tests/test_*.py` suite (105 files including the
+new one) twice back-to-back - all green both times.
+`python3 -m py_compile` clean on `tools.py` and the new test file;
+`import main_v2, agent_decisions, agent_state, task_executor_v2,
+workflows, web_server, budgets, departments, performance, core, strategy,
+tools, llm_provider, visualization` clean. Exercised the real pipeline
+end to end, not just the unit-level tool registry: `main_v2.py agent-run
+"How much free capacity does the Enginering department have right now?"`
+in an isolated temp directory (`config.json` copied in, `PYTHONPATH` set,
+fresh unstaffed registry) - the mock provider's tool call to
+`get_department_capacity` returned the new note live through the real
+CLI output. Restored `data/agent_states.json`/`data/performance_metrics.json`
+and removed every generated `data/budgets.json`/`data/workflows.json`
+(plus this session's `data/test_capnote_*.json`/`data/test_tools_*.json`)
+after every run, per CLAUDE.md.
+
+### 🔬 Research (Slice 2: MCP spec changes - least-recently-checked, re-confirmed)
+
+Last dedicated check was 2026-09-18 ("nothing changed" against the
+2026-07-28 spec). Re-checked today: **still nothing newer.** 2026-07-28
+remains the current specification - the official changelog and
+secondary coverage (The Register, WorkOS, the Agentic AI Foundation) all
+agree no newer revision or release candidate exists as of late November
+2026, with the next revisions targeted for March and September 2027.
+Confirms the same shape already on record (protocol-level sessions
+removed, version/capability info moved into per-request `_meta`,
+Ping/`logging/setLevel`/SSE resumability removed, Roots/Sampling/Logging/
+Dynamic Client Registration deprecated under a 12-month compat window,
+CIMD as the standard auth registration path) - no new information beyond
+reconfirming the date. **No action needed** - exposing this system as an
+MCP server over stdio remains the same cheap, not-yet-built, not-blocked
+candidate the baseline sweep identified. This was the least-recently-
+checked slice in the rotation (2026-09-18, vs. slice 4 at 2026-11-30,
+slice 6 at 2026-11-29, slice 1 at 2026-11-27); slice 3 (agent frameworks,
+2026-10-14) is now the oldest unchecked slot for the next session.
+
+Sources: [modelcontextprotocol.io/specification/2026-07-28/changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog), [blog.modelcontextprotocol.io/posts/2026-07-28](https://blog.modelcontextprotocol.io/posts/2026-07-28/), [theregister.com - MCP gets an enterprise makeover](https://theregister.com/ai-and-ml/2026/07/29/mcp-gets-an-enterprise-makeover/5280027)
+
+### 📝 Next Steps
+
+- **Closed this session**: `tools.py`'s `get_department_capacity()` gave
+  a hallucinated or typo'd department name the exact same confident,
+  fully-populated zero-reading as a real idle department, with no
+  disclosure at all - the one tool in this file with no honesty
+  mechanism for that ambiguity. Now emits a `"note"` whenever
+  `agent_count == 0`, matching `get_department_budget`'s existing style.
+- Slice 3 (agent frameworks - org/budget/capacity modeling, last checked
+  2026-10-14) is now the least-recently-checked research rotation slot.
+- All standing policy-question items from checkpoints 42-116's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, the negation-handling residual
+  limits, `strategy.py`'s `apply_reallocations()` lock-bypass (still no
+  live concurrent caller), and checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question) - unchanged, still
+  open. The skill_level gate remains the most actionable owner decision
+  pending.
+- **New, related, deliberately not fixed this session**: `tools.py`'s
+  `list_tasks()` accepts a free-text `status` filter with no validation
+  against the three values its own description names (`queued`,
+  `completed`, `escalated`) - a typo'd status silently returns zero
+  matches with no disclosure, the same shape of bug this checkpoint just
+  fixed for capacity, one function over. Left for a session of its own
+  rather than folded in here under time pressure; unlike capacity's fix,
+  it needs a decision on whether an unrecognized status should be an
+  error (`list_tasks` has never raised before) or a `"note"` the way this
+  checkpoint's fix does - a judgment call worth making deliberately, not
+  inside this one's diff.
+
+---
+
 # Daily Progress Report - December 3, 2026
 
 ## 📉 CHECKPOINT 116: CHECKPOINT 94'S "COULD BE NICER, NOT PROVABLY WRONG" VERDICT ON `get_quality_trend()` DIDN'T HOLD AT THE ONE POINT IT NEVER TRIED

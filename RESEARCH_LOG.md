@@ -18,6 +18,39 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-04 — Slice 2 re-check: MCP spec changes (NOTHING CHANGED)
+
+Least-recently-checked slice in the rotation (last dedicated check
+2026-09-18, vs. slice 4 at 2026-11-30, slice 6 at 2026-11-29, slice 1 at
+2026-11-27).
+
+**Finding: still nothing newer than 2026-07-28.** The official changelog
+and secondary coverage (The Register, WorkOS, the Agentic AI Foundation)
+all agree 2026-07-28 remains the current specification as of late
+November 2026, with the next revisions targeted for March and September
+2027 - no announced date has slipped closer. Same shape already on
+record from 2026-09-18's entry: protocol-level sessions removed (version/
+client-identity/capability info now rides in each request's `_meta`
+instead of an `initialize` handshake), a new `server/discover` call
+replacing that handshake, `ping`/`logging/setLevel`/SSE stream
+resumability removed outright, Roots/Sampling/Logging/Dynamic Client
+Registration deprecated under a 12-month backward-compat window in favor
+of Client ID Metadata Documents (CIMD), and server-initiated requests
+now restricted to windows where the server is actively processing a
+client request. Nothing here changes the standing answer: exposing this
+system as an MCP server (stdio, JSON-RPC, zero new dependency) remains
+the same cheap, high-value, not-yet-built, not-blocked candidate every
+prior check of this slice has identified.
+
+**No code change. No dependency change.** Slice 3 (agent frameworks -
+org/budget/capacity modeling, last checked 2026-10-14) is now the
+least-recently-checked slot for the next session that picks the
+ecosystem rotation.
+
+Sources: [modelcontextprotocol.io/specification/2026-07-28/changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog), [The 2026-07-28 Specification](https://blog.modelcontextprotocol.io/posts/2026-07-28/), [MCP gets an enterprise makeover](https://theregister.com/ai-and-ml/2026/07/29/mcp-gets-an-enterprise-makeover/5280027), [MCP's stateless spec, explained](https://workos.com/blog/mcp-stateless-spec-2026-07-28)
+
+---
+
 ## 2026-11-30 — Slice 4, durable execution / persistence (CHECKED, STILL NOTHING ACTIONABLE)
 
 Picked slice 4 over slice 5 (observability) - both were flagged as
