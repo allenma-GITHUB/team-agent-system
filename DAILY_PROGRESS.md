@@ -1,3 +1,205 @@
+# Daily Progress Report - December 5, 2026
+
+## 🔎 CHECKPOINT 118: `list_tasks()`'S STATUS FILTER COULDN'T TELL A MODEL "THAT STATUS ISN'T REAL" FROM "THAT STATUS IS REAL AND JUST EMPTY RIGHT NOW"
+
+Session opened on `main` already in sync with `origin/main` at `e703aae`
+(checkpoint 117). Ran the full 106-file suite before starting new work -
+all green. Restored the two seed files afterward.
+
+### 🔎 Proven live before touching anything
+
+Checkpoint 117's own Next Steps named this exact spot as a deliberate,
+unfixed defect left for a session of its own: `tools.py`'s `list_tasks()`
+filters on `status` with plain string equality and no validation against
+the values its own description names, "the same shape of bug [checkpoint
+117] just fixed for capacity, one function over."
+
+Confirmed live, direct `ToolRegistry.execute()` calls against an isolated
+tasks fixture, no mocking:
+
+```
+list_tasks({"status": "escalated"})  -> {"total_matching": 0, "showing": 0, "tasks": []}   # real status, genuinely empty
+list_tasks({"status": "Queued"})     -> {"total_matching": 0, "showing": 0, "tasks": []}   # typo (capital Q)
+list_tasks({"status": "archived"})   -> {"total_matching": 0, "showing": 0, "tasks": []}   # hallucinated status
+```
+
+All three are byte-for-byte identical. A model that asks for `"Queued"`
+and gets zero results has no way to tell it mistyped the filter from
+correctly learning there is nothing queued - exactly the fabricated-
+confidence shape checkpoint 117 closed for `get_department_capacity()`.
+
+While proving this, found a second, related defect in the same function:
+the tool's own description and parameter schema named only three of the
+four real status values `main_v2.py` ever writes into `tasks.json`
+(`"queued"`, `"completed"`, `"escalated"`) - `"failed"`, written by
+`_task_status_for_result()` when a task's execution thread raises, was
+never mentioned. It worked correctly as a filter
+(`list_tasks({"status": "failed"})` returned real matches) but a model
+reading the tool description had no way to know to ask for it - confirmed
+live alongside the three cases above.
+
+### 🔧 Fix
+
+**`tools.py`**: added a module-level `KNOWN_TASK_STATUSES = ("queued",
+"completed", "escalated", "failed")` tuple, used in three places so the
+description and the validation can't drift apart again: (1) the
+`list_tasks` tool's `description` and its `status` parameter's
+`description`, which now name all four real values instead of three; (2)
+`list_tasks()`'s handler, which still filters on an unrecognized status
+(so a genuine typo doesn't silently fall back to showing everything) but
+now appends a `"note"` naming the bad value and the recognized ones when
+`status` isn't in the known set. A recognized status with zero matches
+gets no note - that case is real and needs no disclosure, same as
+`get_department_capacity`'s fix only firing on the ambiguous zero-agent
+case, not every zero. The existing truncation note and the new
+unknown-status note can both fire into the same `"note"` field (joined,
+space-separated) rather than one silently overwriting the other, though
+in practice they're mutually exclusive today - an unrecognized status
+always filters to zero matches, which can never also be a truncated set.
+
+No change to any other tool in this file, to `CapacityManager`, or to how
+`main_v2.py`/`task_executor_v2.py` write `status` - this is scoped to the
+one handler and its own description/schema.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+`list_tasks`'s JSON payload now sometimes carries a `"note"` it never did
+before, and its tool description now advertises `"failed"` as a filter
+value it always silently accepted but never told a model about. Every
+other field (`total_matching`, `showing`, each listed task's contents) is
+byte-for-byte unchanged in every case - additive disclosure, not a value
+change.
+
+### 🧪 Validation
+
+New `tests/test_list_tasks_unknown_status_note.py`, 4 tests: (1) four
+typo'd/hallucinated statuses (`"Queued"`, `"qeued"`, `"archived"`,
+`"In_Progress"`) against a fixture with real tasks all get the note,
+name the bad value, and name every known status; (2) a real status
+(`"escalated"`) with genuinely zero matches gets no spurious note -
+regression guard against the fix contaminating a clean empty reading;
+(3) all four `KNOWN_TASK_STATUSES` values, including `"failed"`, match
+real fixture tasks cleanly with no note - pins that the fix didn't
+accidentally start flagging a real status; (4) calling with no `status`
+argument at all is byte-for-byte unaffected.
+
+Confirmed the test catches the regression: `git stash`'d `tools.py` back
+to the pre-fix version and re-ran the new file directly - failed
+immediately and deterministically (`ImportError: cannot import name
+'KNOWN_TASK_STATUSES' from 'tools'`, since the whole mechanism doesn't
+exist pre-fix). `git stash pop` restored the fix; ran the file again,
+twice back-to-back, both green with identical output. Ran the full
+`tests/test_*.py` suite (107 files including the new one) twice
+back-to-back - all green both times. `python3 -m py_compile` clean on
+`tools.py` and the new test file; `import main_v2, agent_decisions,
+agent_state, task_executor_v2, workflows, web_server, budgets,
+departments, performance, core, strategy, tools, llm_provider,
+visualization` clean.
+
+Tried to exercise this live through `main_v2.py agent-run`'s real CLI the
+way checkpoint 117 did, and hit a genuine, pre-existing limitation worth
+naming honestly rather than papering over: `llm_provider.py`'s
+`_mock_tool_response()` (the only provider this container can actually
+run) always calls `list_tasks` with `args = {}` - it has no equivalent of
+`_mock_pick_department()` to extract a status word from the prompt text,
+so no natural-language CLI prompt can drive the `status` argument at all
+through the mock provider. This is not a defect introduced or masked by
+this fix (the mock provider has never passed a status filter to
+`list_tasks`, filtered or not), so it is out of scope here, but it means
+end-to-end validation for this specific change stopped at the
+`ToolRegistry`/ `build_readonly_registry()` level - the exact function
+object `main_v2.py` and `task_executor_v2.py` construct and call in
+production, just not driven through the mock LLM's text-sniffing layer.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed every generated `data/budgets.json`/`data/workflows.json` (plus
+this session's `data/test_listnote_*.json`) after every run, per
+CLAUDE.md.
+
+### 🔬 Research (Slice 3: agent frameworks - org/budget/capacity modeling, least-recently-checked)
+
+Last dedicated check was 2026-10-14 ("nothing changed"). This pass found
+two real candidates for the first time in this slice's history -
+**SynthOrg** (`github.com/Aureliolo/synthorg`: departments, hierarchy,
+per-run budgets with hard cost ceilings) and **OfficeTown** (arXiv
+2610.23194: a generated org with 12 professionals across 7 departments
+and a staffing target/cap) - but neither is adoptable. SynthOrg carries
+three independent disqualifiers checked directly against the repo: it is
+licensed **BUSL-1.1** (a source-available license this log's own rules
+flag as dressed-up-as-open-source), was **archived by its owner on
+2026-09-03** (read-only, dead), and its own README calls it **pre-alpha,
+not yet fully working** - any one of the three would be enough alone.
+OfficeTown couldn't be checked past its abstract: `arxiv.org` doesn't
+resolve from this session's network, so no evidence of a public code
+release was found in what *is* reachable, and per this log's own
+confidence-note convention it's recorded as an unverified candidate to
+revisit, not promoted to a finding. **No action needed, no dependency
+change** - full detail in `RESEARCH_LOG.md`'s 2026-12-05 entry. Slice 4
+(durable execution/persistence, last checked 2026-11-30) is now the
+least-recently-checked rotation slot.
+
+### 📝 Next Steps
+
+- **Closed this session**: `tools.py`'s `list_tasks()` gave a typo'd or
+  hallucinated `status` filter the exact same zero-matches payload as a
+  real status with genuinely nothing in it, with no disclosure - the
+  checkpoint-117 Next Steps item named explicitly. Now emits a `"note"`
+  on any unrecognized status, and its description/schema finally name
+  `"failed"` as a valid filter value alongside the three it already
+  named.
+- **New, deliberately not touched this session**: `main_v2.py`'s own
+  CLI-level `list_tasks(status=None)` (the `agent-run`-adjacent `list`
+  command, distinct from the agent-facing tool this checkpoint fixed)
+  has the identical unvalidated `t["status"] == status` filter with no
+  disclosure at all - a human typing a typo'd status at the CLI just
+  sees "No tasks found." with no hint why. Lower priority than the
+  agent-facing tool (a human at a terminal can re-read their own typo;
+  a model reasoning over a tool result cannot), but the same shape of
+  gap, one more function over again. Left for its own session.
+- **New, deliberately not touched this session**: `llm_provider.py`'s
+  mock tool-calling layer has no mechanism to extract a `status` value
+  from prompt text for `list_tasks`, unlike `_mock_pick_department()`
+  for the budget/capacity tools - discovered while trying to validate
+  this fix end-to-end through `agent-run`. Means this specific filter
+  path can never be demonstrated through the CLI with the mock
+  provider, only through direct `ToolRegistry`/unit-level calls. Not a
+  correctness bug (the real filter logic is unaffected and was
+  validated directly), but worth a deliberate decision: is a
+  `_mock_pick_status()` worth adding for future checkpoints that touch
+  this tool, or is unit-level validation sufficient given this is a
+  mock provider only ever used for offline-testable determinism, not a
+  production code path at all?
+- All standing policy-question items from checkpoints 42-117's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, the negation-handling residual
+  limits, `strategy.py`'s `apply_reallocations()` lock-bypass (still no
+  live concurrent caller), and checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question) - unchanged, still
+  open. The skill_level gate remains the most actionable owner decision
+  pending.
+
+### Files Modified
+- `tools.py` - `KNOWN_TASK_STATUSES` constant; `list_tasks()`
+  unrecognized-status disclosure; `list_tasks` tool description/schema
+  now name `"failed"`.
+- `tests/test_list_tasks_unknown_status_note.py` - new, 4 tests.
+- `RESEARCH_LOG.md` - Slice 3 re-check entry.
+- `DAILY_PROGRESS.md` - this entry.
+
+---
+
 # Daily Progress Report - December 4, 2026
 
 ## 🔎 CHECKPOINT 117: `get_department_capacity()` HAD NO WAY TO TELL A MODEL "THIS DEPARTMENT DOESN'T EXIST" FROM "THIS DEPARTMENT EXISTS AND IS SIMPLY IDLE"

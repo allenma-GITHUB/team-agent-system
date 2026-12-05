@@ -39,6 +39,15 @@ from departments import DepartmentManager
 # complete.
 MAX_LISTED_TASKS = 25
 
+# The real status values main_v2.py's _task_status_for_result() and
+# submit_task() ever write into tasks.json. list_tasks()'s own tool
+# description used to name only three of these four ("queued",
+# "completed", "escalated") - "failed" worked as a filter but a model
+# reading the description would never know to ask for it. Defined once
+# here so the description and the unrecognized-status disclosure below
+# can't drift apart from each other again.
+KNOWN_TASK_STATUSES = ("queued", "completed", "escalated", "failed")
+
 
 @dataclass
 class Tool:
@@ -310,8 +319,23 @@ def build_readonly_registry(budgets=None, capacity=None,
         except (json.JSONDecodeError, OSError) as exc:
             return {"tasks": [], "error": f"Could not read task history: {exc}"}
 
+        notes = []
         if status:
             all_tasks = [t for t in all_tasks if t.get("status") == status]
+            if status not in KNOWN_TASK_STATUSES:
+                # A typo'd or hallucinated status (e.g. "Queued", "archived")
+                # filters to the exact same zero-matches shape as a real
+                # status that simply has no tasks right now - the same
+                # fabricated-confidence gap checkpoint 117 closed one
+                # function over in get_department_capacity(). Disclose it
+                # rather than let a model read "0 results" as "there is
+                # nothing in this state" when it may just be the filter
+                # that's wrong.
+                notes.append(
+                    f"'{status}' is not a recognized task status - expected one "
+                    f"of {', '.join(KNOWN_TASK_STATUSES)}. The 0 results below "
+                    "may just mean the filter doesn't match anything real."
+                )
 
         shown = all_tasks[-MAX_LISTED_TASKS:]
         payload = {
@@ -329,8 +353,10 @@ def build_readonly_registry(budgets=None, capacity=None,
             ],
         }
         if len(all_tasks) > len(shown):
-            payload["note"] = (f"Showing only the {len(shown)} most recent of "
-                                f"{len(all_tasks)} matching tasks.")
+            notes.append(f"Showing only the {len(shown)} most recent of "
+                         f"{len(all_tasks)} matching tasks.")
+        if notes:
+            payload["note"] = " ".join(notes)
         return payload
 
     registry = ToolRegistry(allow_mutating=False)
@@ -381,13 +407,13 @@ def build_readonly_registry(budgets=None, capacity=None,
     registry.register(Tool(
         name="list_tasks",
         description=(f"List submitted tasks, most recent {MAX_LISTED_TASKS} shown, "
-                     "optionally filtered by status ('queued', 'completed', 'escalated')."),
+                     f"optionally filtered by status ({', '.join(KNOWN_TASK_STATUSES)})."),
         parameters={
             "type": "object",
             "properties": {
                 "status": {
                     "type": "string",
-                    "description": "Optional status filter: queued, completed, or escalated.",
+                    "description": f"Optional status filter: one of {', '.join(KNOWN_TASK_STATUSES)}.",
                 },
             },
         },

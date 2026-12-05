@@ -18,6 +18,67 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-05 — Slice 3 re-check: agent frameworks — org/budget/capacity modeling (TWO REAL CANDIDATES FOUND, NEITHER ADOPTABLE)
+
+Least-recently-checked slice (last dedicated check 2026-10-14, per that
+entry and checkpoint 117's Next Steps). Standing question, unchanged from
+every prior check of this slice: has anything appeared that actually
+models an org (departments, budgets, capacity) as first-class data the
+way this project's `departments.py`/`budgets.py` do, rather than generic
+orchestration?
+
+**Finding: for the first time in this slice's rotation, two real
+candidates turned up** - both worth recording in detail rather than
+folding into another "nothing changed."
+
+- **SynthOrg** (`github.com/Aureliolo/synthorg`) - genuinely the closest
+  match yet: companies have departments, a hierarchy (including a CEO
+  role), department templates, an org-chart dashboard, per-run budget
+  settings, and runs that hit a hard cost ceiling park until an operator
+  raises it - the same shape of idea as this project's budget-gated
+  escalation. Checked directly rather than trusting the search summary:
+  **license is BUSL-1.1** (Business Source License), exactly the kind of
+  source-available-dressed-as-open-source license this log's own rules
+  flag - free only for non-competing orgs under 500 employees/contractors,
+  converting to Apache 2.0 on a future Change Date set in the LICENSE
+  file, not today. On top of the license trap: the repository was
+  **archived by its owner on 2026-09-03** (read-only, no further commits
+  possible), has 11 stars, and its own README describes it as
+  **pre-alpha and not yet fully working**. Three independent
+  disqualifiers (license, dead, unfinished), any one of which would be
+  enough on its own.
+- **OfficeTown** (arXiv 2610.23194, "Generative Organizations for
+  Evolving Agent Intelligence") - a generated organization with 12
+  professionals across 7 departments, a staffing target and cap, run
+  over a 181-day simulated window. Could not be checked past the search
+  summary: `arxiv.org` is not reachable from this session's network
+  (DNS resolution fails - would need to be added to the environment's
+  allowed hosts to fetch directly). No evidence of a public code release
+  surfaced in what *is* reachable, so per this log's own confidence-note
+  convention this stays unverified rather than promoted to a finding -
+  recorded as a candidate to re-check if network access to arXiv is ever
+  granted, not as "checked."
+
+Secondary 2026 framework releases turned up in the same pass (Microsoft
+Agent Framework 1.0, Vercel eve 1.0, Embabel 1.0, Koog 1.0, TanStack AI
+1.0, Agno v2.6.0) are all generic orchestration/runtime SDKs with no
+org/budget/capacity primitives - same conclusion as every prior slice-3
+check, not detailed individually here since none is a new candidate.
+
+**No action needed, no code change, no dependency change** - even had
+SynthOrg been clean, "research informs design; it never licenses adding
+a dependency" per this log's own rule, and the zero-dependency
+constraint is unaffected regardless. Slice 4 (durable execution/
+persistence, last checked 2026-11-30) and slice 5 (observability, last
+partial check 2026-11-28) are now ahead of slice 3 in the
+least-recently-checked rotation; slice 6 (security advisories, checked
+2026-11-29) and slice 1 (model/provider landscape, checked 2026-11-27)
+remain the most recently checked.
+
+Sources: [SynthOrg (github.com/Aureliolo/synthorg)](https://github.com/Aureliolo/synthorg), [OfficeTown abstract (arxiv.org/abs/2610.23194)](https://arxiv.org/abs/2610.23194), [Microsoft Agent Framework 1.0](https://vikasgoyal.github.io/industries/agentic/agentic-ai-2026-04-15.html), [Vercel eve 1.0 GA](https://builtin.com/articles/vercel-eve-agentic-infrastructure-release-20261130)
+
+---
+
 ## 2026-12-04 — Slice 2 re-check: MCP spec changes (NOTHING CHANGED)
 
 Least-recently-checked slice in the rotation (last dedicated check
