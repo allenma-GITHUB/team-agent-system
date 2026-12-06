@@ -18,6 +18,63 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-06 — Slice 5 re-check: observability platform choice (ACQUISITION FOUND, VERDICT UNCHANGED)
+
+Checkpoint 118's Next Steps named slice 4 (durable execution) as the
+least-recently-checked slot, but that's not what the rotation's own math
+says: slice 4 was fully re-checked 2026-11-30, slice 2 on 2026-12-04, and
+slice 3 on 2026-12-05 - all more recent than slice 5's last *full* check,
+which is still the 2026-09-11 baseline. 2026-11-28's session only
+re-checked one piece of slice 5 (the OTel GenAI semconv stability
+question, itself re-confirmed unchanged - still "Development", no
+Stable attributes) without re-surveying the observability *platform*
+question the baseline actually answered with a Langfuse verdict. That
+makes slice 5 the genuinely stalest full slice, not slice 4. Treating
+checkpoint 118's restated claim as authoritative without re-deriving it
+would have skipped this slice again for a third cycle in a row -
+exactly the kind of staleness this log exists to prevent.
+
+**Finding: Langfuse was acquired by ClickHouse, announced 2026-01-16 -
+verdict for this project is unchanged.** Confirmed via Langfuse's own
+announcement (`langfuse.com/blog/joining-clickhouse`) and ClickHouse's
+blog (`clickhouse.com/blog/clickhouse-acquires-langfuse-open-source-llm-observability`),
+corroborated by InfoWorld's 2026-01-19 coverage: the Langfuse team joined
+ClickHouse, Langfuse Cloud keeps running as a standalone service, and
+both parties state core features stay under the existing **MIT** license
+(the `ee/`-only carve-out the baseline already noted). The acquisition
+is unsurprising in hindsight - Langfuse v3 had already made ClickHouse
+its core data layer before the deal, the same reason the baseline
+recommends the project's six-container self-hosted stack (web, worker,
+Postgres, ClickHouse, Redis, MinIO). This is the same shape of risk
+promptfoo's OpenAI acquisition was (2026-03-09, re-checked 2026-11-28,
+"resolved, no risk") - a dependency's owner changing doesn't matter if
+the license and self-hosting terms survive it, and here they're
+reported to. One live discrepancy, not resolved: secondary
+pricing-aggregator pages disagree on whether self-hosted SSO/RBAC still
+ship free post-acquisition or now sit behind the `LANGFUSE_EE_LICENSE_KEY`
+gate alongside SCIM/audit-logging/data-retention-policies (which the
+baseline already placed behind that gate) - `langfuse.com` itself
+doesn't resolve from this session's network (DNS failure, same
+unreachable-host shape as `arxiv.org` in checkpoint 118's slice-3 entry),
+so the primary pricing/license-key docs couldn't be read directly to
+settle it. Doesn't change the verdict either way: this project still
+emits no telemetry of any kind today, so which specific EE features are
+gated is a question for whoever eventually turns Langfuse on, not a
+blocker now.
+
+**No code change. No dependency change** - this project still has zero
+third-party dependencies and emits nothing Langfuse could ingest; the
+standing conclusion ("add capability underneath the existing code,
+adopt an observability sink only once there's real work to observe")
+is unaffected by who owns the vendor. Slice 1 (model/provider landscape,
+re-checked 2026-11-27) is now the least-recently-checked full slice for
+the next session that picks the ecosystem rotation; slice 4 (2026-11-30),
+2 (2026-12-04) and 3 (2026-12-05) all remain fresher than that.
+
+Sources: [Langfuse: Joining ClickHouse](https://langfuse.com/blog/joining-clickhouse), [ClickHouse welcomes Langfuse: The future of open-source LLM observability](https://clickhouse.com/blog/clickhouse-acquires-langfuse-open-source-llm-observability), [ClickHouse buys Langfuse as data platforms race to own the AI feedback loop (InfoWorld, 2026-01-19)](https://www.infoworld.com/article/4118621/clickhouse-buys-langfuse-as-data-platforms-race-to-own-the-ai-feedback-loop.html), [Langfuse pricing - self-host (secondary, unresolved discrepancy)](https://langfuse.com/pricing-self-host.md)
+
+---
+
 ## 2026-12-05 — Slice 3 re-check: agent frameworks — org/budget/capacity modeling (TWO REAL CANDIDATES FOUND, NEITHER ADOPTABLE)
 
 Least-recently-checked slice (last dedicated check 2026-10-14, per that

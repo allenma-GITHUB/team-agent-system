@@ -16,7 +16,7 @@ from performance import analytics
 from workflows import workflow_engine, create_feature_request_workflow, create_bug_fix_workflow
 from strategy import strategic_planner
 from visualization import render_bar
-from tools import build_readonly_registry
+from tools import build_readonly_registry, KNOWN_TASK_STATUSES
 from agent_loop import run_agent_loop, RESULT_PREVIEW_CHARS
 from llm_provider import ToolsUnsupportedError, ToolCallFailedError
 
@@ -185,6 +185,19 @@ def list_tasks(status=None):
 
     if status:
         tasks = [t for t in tasks if t["status"] == status]
+        if status not in KNOWN_TASK_STATUSES:
+            # Same fabricated-confidence gap checkpoint 118 closed for the
+            # agent-facing list_tasks tool: a typo'd or hallucinated status
+            # filters to the identical zero-match "No tasks found." as a
+            # real status with genuinely nothing in it. A human at a
+            # terminal can misread that as "nothing is escalated" when
+            # they actually mistyped the flag, so name the mismatch
+            # instead of staying silent about it.
+            print(
+                f"Note: '{status}' is not a recognized task status - expected "
+                f"one of {', '.join(KNOWN_TASK_STATUSES)}. The result below may "
+                "just mean the filter doesn't match anything real."
+            )
 
     if not tasks:
         print("No tasks found.")

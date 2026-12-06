@@ -1,3 +1,174 @@
+# Daily Progress Report - December 6, 2026
+
+## 🔎 CHECKPOINT 119: `main_v2.py`'S CLI `list --status` HAD THE IDENTICAL DISCLOSURE GAP CHECKPOINT 118 CLOSED FOR THE AGENT-FACING TOOL, ONE FUNCTION OVER
+
+### Housekeeping: yesterday's checkpoint 118 commit existed but was never on `main` or pushed
+
+Session started with `HEAD` detached at `cb411f4` ([CHECKPOINT-118]),
+fully validated (tests green, seed files restored per its own commit
+message) but with local `main` and `origin/main` both still at `e703aae`
+(checkpoint 117) - the prior session's work was never fast-forwarded
+onto `main` or pushed. Confirmed `cb411f4` was a clean fast-forward of
+`main` (`git log HEAD..main` empty) before acting: re-ran its own test
+(`tests/test_list_tasks_unknown_status_note.py`) and `py_compile`, both
+clean, then `git checkout main && git merge --ff-only cb411f4 && git
+push origin main`. `origin/main` now correctly carries checkpoint 118.
+Recording this so it isn't mistaken for data loss or a skipped
+checkpoint by a future session reading `git log`.
+
+### 🔎 Proven live before touching anything
+
+Checkpoint 118's own Next Steps named this exact spot as a deliberate,
+not-yet-fixed gap, explicitly scoped to "its own session": `main_v2.py`'s
+CLI-level `list_tasks(status=None)` (the `python main_v2.py list
+--status <x>` command, distinct from the agent-facing `list_tasks` tool
+checkpoint 118 fixed in `tools.py`) has the identical unvalidated
+`t["status"] == status` filter, with no disclosure of any kind.
+
+Confirmed live via `main_v2.main()` run against a crafted `sys.argv`
+inside an isolated temp directory (never touching the real repo's
+`data/`), with one real `queued` task submitted and nothing escalated:
+
+```
+list --status escalated  -> "No tasks found."   # real status, genuinely empty
+list --status Queued     -> "No tasks found."   # typo (capital Q)
+list --status archived   -> "No tasks found."   # hallucinated status
+```
+
+All three printed byte-for-byte the same line. A human at a terminal
+can in principle re-read their own typed command, unlike a model
+reasoning over a JSON payload - but "No tasks found." carries no hint
+that anything was mistyped at all, so the practical gap is the same
+shape checkpoint 118 closed one function over, just a worse-off reader
+on the other end of a plainer message.
+
+### 🔧 Fix
+
+**`main_v2.py`**: imports `tools.py`'s `KNOWN_TASK_STATUSES` (the
+constant checkpoint 118 introduced - not a second, divergent
+redefinition) and, in `list_tasks()`, prints a `"Note: '<status>' is not
+a recognized task status - expected one of ..."` line immediately before
+`"No tasks found."` whenever the requested `status` isn't one of the
+four real values. Mirrors `tools.py`'s own fix exactly: the filter
+behavior is unchanged (an unrecognized status still filters, so a
+genuine typo doesn't silently show everything), and a recognized status
+with zero real matches - `escalated` in the proof above - still prints
+nothing extra. No change to `show_task()`, `show_status()`, or any other
+CLI command; scoped to this one function.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+`python main_v2.py list --status <x>` now sometimes prints an extra
+`Note:` line it never did before. Every other line of output (the task
+table, `"No tasks found."` itself, exit behavior) is byte-for-byte
+unchanged in every case - additive disclosure only, exactly like
+checkpoint 118.
+
+### 🧪 Validation
+
+New `tests/test_cli_list_unknown_status_note.py`, 4 tests, built on the
+`IsolatedCwd`/`_run_cli` harness `tests/test_cli_flag_parsing.py` already
+established for driving `main_v2.main()` against a crafted `sys.argv` in
+a throwaway temp directory: (1) four typo'd/hallucinated statuses
+(`"Queued"`, `"qeued"`, `"archived"`, `"In_Progress"`) each get the note,
+name the bad value, and name every `KNOWN_TASK_STATUSES` value, while
+still printing `"No tasks found."`; (2) a real status (`"escalated"`)
+with genuinely zero matches prints exactly `"No tasks found.\n"` and
+nothing else - regression guard against the fix contaminating a clean
+empty reading; (3) a real status with a real match (`"queued"`) lists
+cleanly with no note; (4) calling `list` with no `--status` at all is
+byte-for-byte unaffected.
+
+Confirmed the test catches the regression: `git stash`'d the `main_v2.py`
+change and re-ran the new file directly - failed immediately and
+deterministically (`AssertionError: no disclosure for unrecognized
+status 'Queued'`). `git stash pop` restored the fix; reran clean twice
+back-to-back. `python3 -m py_compile` clean on `main_v2.py` and the new
+test file; `import main_v2, agent_decisions, agent_state,
+task_executor_v2, workflows, web_server, budgets, departments,
+performance, core, strategy, tools, llm_provider, visualization` clean.
+Full `tests/test_*.py` suite (103 files including the new one) run
+twice back-to-back - all green both times. Restored
+`data/agent_states.json`/`data/performance_metrics.json` and removed
+every generated `data/budgets.json`/`data/workflows.json` after every
+run, per CLAUDE.md.
+
+### 🔬 Research (Slice 5: observability platform choice)
+
+Checkpoint 118's Next Steps named slice 4 as the next-due slot, but
+re-deriving the rotation from each slice's own last-*full*-check date
+shows slice 5 (observability) is actually stalest - still the
+2026-09-11 baseline, since 2026-11-28 only re-checked one sub-piece
+(OTel semconv stability) without re-surveying the platform question
+itself. Found that **Langfuse was acquired by ClickHouse**, announced
+2026-01-16: core features stay MIT per both companies' own
+announcements, Langfuse Cloud keeps running standalone - the baseline's
+verdict (self-host Langfuse once there's real work to observe; this
+project emits no telemetry today) is unchanged. One discrepancy left
+open rather than guessed at: secondary pricing pages disagree on
+whether self-hosted SSO/RBAC still ship free post-acquisition;
+`langfuse.com` doesn't resolve from this session's network, so the
+primary docs couldn't settle it directly. **No action needed, no
+dependency change** - full detail in `RESEARCH_LOG.md`'s 2026-12-06
+entry. Slice 1 (2026-11-27) is now the least-recently-checked full
+slice for the next session.
+
+### 📝 Next Steps
+
+- **Closed this session**: `main_v2.py`'s CLI `list_tasks()` gave a
+  typo'd or hallucinated `--status` filter the same unlabeled "No tasks
+  found." as a real status with genuinely nothing in it - checkpoint
+  118's own named gap. Now prints a `Note:` line naming the bad value
+  and the real ones, sharing `tools.py`'s `KNOWN_TASK_STATUSES` rather
+  than redefining it.
+- **New, deliberately not touched this session**: checkpoint 118's own
+  open question about whether `llm_provider.py`'s mock tool-calling
+  layer deserves a `_mock_pick_status()` (so `status` can be driven
+  through `agent-run`'s natural-language CLI, the way
+  `_mock_pick_department()` does for budget/capacity tools) is still
+  unresolved - this session's fix is CLI-argument-driven (`--status`),
+  not mock-provider-driven, so it doesn't bear on that question either
+  way. Left for its own session, as checkpoint 118 already asked.
+- **Policy correction for future sessions**: the research-rotation
+  "least-recently-checked" slot named in a checkpoint's Next Steps
+  should be re-derived from each slice's own last-*full*-check date
+  before being trusted, not copied forward - this session found
+  checkpoint 118's claim (slice 4 next) didn't hold up against slice
+  5's actual 2026-09-11 baseline-only history. Not a defect in any code
+  path, just a documentation-process note worth stating explicitly so
+  it isn't silently relitigated again.
+- All standing policy-question items from checkpoints 42-118's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, the negation-handling residual
+  limits, `strategy.py`'s `apply_reallocations()` lock-bypass (still no
+  live concurrent caller), checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question, and the
+  `llm_provider.py` mock-provider `_mock_pick_status()` question raised
+  above) - unchanged, still open. The skill_level gate remains the most
+  actionable owner decision pending.
+
+### Files Modified
+- `main_v2.py` - imports `KNOWN_TASK_STATUSES` from `tools`;
+  `list_tasks()` prints an unrecognized-status `Note:` line.
+- `tests/test_cli_list_unknown_status_note.py` - new, 4 tests.
+- `RESEARCH_LOG.md` - Slice 5 re-check entry.
+- `DAILY_PROGRESS.md` - this entry.
+
+---
+
 # Daily Progress Report - December 5, 2026
 
 ## 🔎 CHECKPOINT 118: `list_tasks()`'S STATUS FILTER COULDN'T TELL A MODEL "THAT STATUS ISN'T REAL" FROM "THAT STATUS IS REAL AND JUST EMPTY RIGHT NOW"
