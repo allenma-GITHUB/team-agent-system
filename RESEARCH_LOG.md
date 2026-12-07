@@ -18,6 +18,53 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-07 — Slice 1 re-check: model/provider landscape (NOTHING CHANGED)
+
+Slice 1 (last full check 2026-11-27) was the least-recently-checked full
+slice per that entry's own closing note - slices 2-5 were all re-checked
+more recently (2026-12-04, 2026-12-05, 2026-11-30, 2026-12-06
+respectively). Re-verified rather than rotating further, since 10 days
+had passed and this slice carries the only still-open item in the
+rotation (the OpenAI side).
+
+**Anthropic side: re-confirmed unchanged against the primary source.**
+`platform.claude.com/docs/en/about-claude/model-deprecations` is still
+reachable. The two IDs `llm_provider.py`'s `_call_anthropic()` hardcodes
+are still both **Active**, same dates as 2026-11-27's check:
+`claude-sonnet-5` (not sooner than June 30, 2027), `claude-opus-5` (not
+sooner than July 24, 2027). No change.
+
+**OpenAI side: still unverified, still blocked.** `developers.openai.com`
+still fails DNS resolution from this environment's egress proxy
+(`ENOTFOUND`) - the identical failure 2026-11-27 and 2026-09-11 both
+recorded. Per the WebFetch tool's own guidance ("if another host has
+failed the same way, stop trying more sites"), did not also retry
+`help.openai.com`, which failed the same way on 2026-11-27 - no new
+information would come from repeating an already-known network block.
+
+**Why no code change follows:** unchanged from 2026-11-27's reasoning -
+`anthropic`/`openai`/`requests` are not installed in this environment
+(the zero-dependency constraint), so `LLMProvider.detect_providers()`
+can never set either provider available regardless of what the real
+APIs do, and `generate()` always resolves to `_mock_response()`. The
+OpenAI-side model-ID risk stays open and blocked for the same structural
+reason it always has; it is not something this environment can resolve
+without an allowed network host, and not something the zero-dependency
+constraint lets a session work around by installing `openai` to check
+directly.
+
+**No action needed this run.** Both halves of slice 1 are exactly where
+2026-11-27 left them - confirms the research log isn't silently drifting
+on a slice nobody revisits, rather than finding anything new. Slice 2
+(2026-12-04) is now the least-recently-checked full slice for the next
+session that picks the ecosystem rotation.
+
+Sources: [Anthropic model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations)
+(primary, reachable, this date); OpenAI deprecations remain unreachable
+from this environment (`developers.openai.com` — `ENOTFOUND`).
+
+---
+
 ## 2026-12-06 — Slice 5 re-check: observability platform choice (ACQUISITION FOUND, VERDICT UNCHANGED)
 
 Checkpoint 118's Next Steps named slice 4 (durable execution) as the

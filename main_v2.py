@@ -369,6 +369,19 @@ def budget_history(department=None):
     its own until now."""
     rollovers = budget_manager.rollover_history(department)
     scope = f" for '{department}'" if department else ""
+    if department and department not in DepartmentManager.get_departments():
+        # Same fabricated-confidence gap checkpoints 118/119 closed for
+        # `--status`: rollover_history() filters department by plain string
+        # equality, so a typo'd or hallucinated department name ("Engineering",
+        # "marketing_ops") comes back with the exact same empty result as a
+        # real department that simply hasn't rolled over yet - confirmed live,
+        # byte-for-byte identical "No budget rollovers recorded yet for '<x>'."
+        # either way. Name the mismatch instead of staying silent about it.
+        print(
+            f"\nNote: '{department}' is not a recognized department name - "
+            f"expected one of {', '.join(DepartmentManager.get_departments())}. "
+            "The result below may just mean the filter doesn't match anything real."
+        )
     if not rollovers:
         print(f"\nNo budget rollovers recorded yet{scope}.")
         return
@@ -388,6 +401,17 @@ def budget_expenses(department=None):
     `budget history` closed for rollover_log."""
     expenses = budget_manager.recent_expenses(department)
     scope = f" for '{department}'" if department else ""
+    if department and department not in DepartmentManager.get_departments():
+        # Same gap as budget_history() above, one function over -
+        # recent_expenses() filters department by plain string equality too,
+        # so a typo'd or hallucinated department name gets the identical
+        # empty "No expenses recorded yet for '<x>'." a real, genuinely
+        # unspent department would show.
+        print(
+            f"\nNote: '{department}' is not a recognized department name - "
+            f"expected one of {', '.join(DepartmentManager.get_departments())}. "
+            "The result below may just mean the filter doesn't match anything real."
+        )
     if not expenses:
         print(f"\nNo expenses recorded yet{scope}.")
         return

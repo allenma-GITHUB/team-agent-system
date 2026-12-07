@@ -1,3 +1,194 @@
+# Daily Progress Report - December 7, 2026
+
+## 🔎 CHECKPOINT 120: `budget history`/`budget expenses` HAD THE SAME DISCLOSURE GAP AS `list --status`, ONE MORE CLI SURFACE OVER
+
+Session opened on `main` in sync with `origin/main` at `5874a94`
+(checkpoint 119). Ran the full suite before starting new work - all 103
+files green. Restored `data/agent_states.json`/`data/performance_metrics.json`
+and removed the generated `data/budgets.json`/`data/workflows.json`
+afterward, per CLAUDE.md.
+
+### 🔎 Proven live before touching anything
+
+Checkpoints 117-119 closed this exact disclosure gap three times now -
+`get_department_capacity()` (tools.py, checkpoint 117),
+`list_tasks()`'s agent-facing tool (tools.py, checkpoint 118), and its
+CLI counterpart, `list --status` (main_v2.py, checkpoint 119). None of
+their Next Steps named a fourth spot, so this session searched for the
+same bug shape elsewhere: a filter on a categorical field (department,
+status, ...) using plain string equality with no validation against the
+real known values.
+
+Found it in two more CLI functions `main_v2.py` has had since checkpoints
+77/83: `budget_history(department)` and `budget_expenses(department)`,
+both calling straight into `BudgetManager.rollover_history()`/
+`recent_expenses()` (`budgets.py`), which filter with
+`r.department == department` / `e.department == department` - no
+validation against `DepartmentManager.get_departments()` (the same
+canonical list `list_departments` already exposes) anywhere in the path.
+
+Confirmed live, `main_v2.main()` run against a crafted `sys.argv` inside
+an isolated temp directory with nothing recorded for any department:
+
+```
+budget history engineering     -> "No budget rollovers recorded yet for 'engineering'."  # real, genuinely empty
+budget history Engineering     -> "No budget rollovers recorded yet for 'Engineering'."   # typo (capital E)
+budget history marketing_ops   -> "No budget rollovers recorded yet for 'marketing_ops'." # hallucinated department
+```
+
+All three print byte-for-byte the same line modulo the department name
+itself - confirmed identically for `budget expenses`. Also checked, by
+direct `BudgetManager` calls with no mocking, that this isn't a CLI-only
+artifact: `rollover_history()`/`recent_expenses()` themselves return the
+exact same empty list for a real-but-empty, a typo'd, and a hallucinated
+department - the gap is in `budgets.py`, the CLI just has no way to know
+better.
+
+Checked whether an agent-facing tool wraps either method the way
+checkpoint 118 fixed `tools.py`'s `list_tasks` - it doesn't; `tools.py`
+has no tool over `rollover_history()`/`recent_expenses()` at all, so
+there is no third call site to fix here. Also checked the two web
+routes that call the same methods (`web_server.py`'s
+`/api/budget-rollovers`/`/api/budget-expenses`, via
+`build_budget_rollovers_payload()`/`build_budget_expenses_payload()`) -
+they have the identical gap, but return a bare JSON array with no field
+to carry a note on when the list comes back empty. Fixing that would
+mean changing the response shape from a bare list to an object (e.g.
+`{"rollovers": [...], "note": ...}`), which the dashboard's
+`loadBudgetRollovers()`/`loadBudgetExpenses()` would need updating for
+too - a second, separable increment, not folded into this one (see Next
+Steps). The dashboard JS itself never passes `?department=` today, so
+this gap isn't reachable through the UI as it stands, only through a
+direct API call or `curl`.
+
+### 🔧 Fix
+
+**`main_v2.py`**: both `budget_history()` and `budget_expenses()` now
+check `department not in DepartmentManager.get_departments()` (already
+imported; no new import needed) and print a
+`"Note: '<department>' is not a recognized department name - expected
+one of ..."` line before the result whenever a department was supplied
+and isn't a real one - the exact message shape checkpoint 119 already
+established for `--status`. The filter behavior itself is unchanged: an
+unrecognized department still filters to zero matches (no silent
+fallback to showing everything), and a recognized department - whether
+it has real data or is genuinely empty - prints nothing extra.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+`python main_v2.py budget history <dept>` and `budget expenses <dept>`
+now sometimes print an extra `Note:` line they never did before. Every
+other line of output (the rollover/expense table, the "nothing yet"
+message, exit behavior) is byte-for-byte unchanged in every case -
+additive disclosure only, exactly like checkpoints 118/119.
+
+### 🧪 Validation
+
+New `tests/test_cli_budget_unknown_department_note.py`, 4 tests, built
+on the same `IsolatedCwd`/`_run_cli` harness checkpoint 119's test file
+established: (1) four typo'd/hallucinated departments (`"Engineering"`,
+`"enginering"`, `"marketing_ops"`, `"Sales"`) each get the note on both
+`budget history` and `budget expenses`, naming the bad value and every
+real department; (2) a real department (`"design"`) gets no note on
+either command - checked as "no `Note:` present" rather than "output is
+literally empty", since `budget_manager` is the real process-global
+singleton loaded once at import time from whatever `data/budgets.json`
+already exists at the repo root, which CLAUDE.md documents the suite run
+as dirtying; running this file alone, `design` is genuinely empty, but
+running it inside the full suite an earlier file's own fixture had
+already legitimately spent against `design` first - either way is a
+correctly-recognized department, so either way is a valid "no note"
+regression guard, which is the only invariant this test actually needs;
+(3) a real department (`"engineering"`) with real recorded expenses
+*and* a real forced rollover (backdating `period_start`, the same
+technique `tests/test_budgets.py`'s own rollover tests use) still prints
+cleanly with no note; (4) calling either command with no department
+argument at all is unaffected - checked the same way as (2), since by
+the time this test runs in the back-to-back double loop, test (3) has
+already put real data on the shared singleton.
+
+Confirmed the test catches the regression: `git stash`'d the `main_v2.py`
+change and re-ran the new file directly - failed immediately and
+deterministically (`AssertionError: no disclosure for unrecognized
+department 'Engineering'`). `git stash pop` restored the fix.
+`python3 -m py_compile` clean on `main_v2.py` and the new test file;
+`import main_v2, agent_decisions, agent_state, task_executor_v2,
+workflows, web_server, budgets, departments, performance, core,
+strategy, tools, llm_provider, visualization` clean. Full
+`tests/test_*.py` suite (104 files including the new one) run twice
+back-to-back from a clean `data/` state - all green both times. Restored
+`data/agent_states.json`/`data/performance_metrics.json` and removed
+every generated `data/budgets.json`/`data/workflows.json` after every
+run, per CLAUDE.md.
+
+### 🔬 Research (Slice 1: model/provider landscape)
+
+Slice 1 (2026-11-27) was the least-recently-checked full slice per that
+entry's own closing note. Re-verified rather than rotating further,
+since the only still-open item in the whole rotation lives here (the
+OpenAI side). **Anthropic side re-confirmed unchanged**: `claude-sonnet-5`/
+`claude-opus-5` both still Active against the primary deprecations page,
+same retirement dates as 2026-11-27. **OpenAI side still unverified,
+still blocked** - `developers.openai.com` still fails DNS resolution
+from this environment, the same failure recorded on 2026-11-27 and
+2026-09-11. **No action needed, no code or dependency change** - full
+detail in `RESEARCH_LOG.md`'s 2026-12-07 entry. Slice 2 (2026-12-04) is
+now the least-recently-checked full slice for the next session.
+
+### 📝 Next Steps
+
+- **Closed this session**: `main_v2.py`'s `budget_history()` and
+  `budget_expenses()` gave a typo'd or hallucinated `department` the
+  same unlabeled empty result as a real department with genuinely
+  nothing recorded - the fourth call site of the checkpoint 117/118/119
+  bug family, now closed with the same `Note:` disclosure.
+- **New, deliberately not touched this session**: `web_server.py`'s
+  `/api/budget-rollovers` and `/api/budget-expenses` routes
+  (`build_budget_rollovers_payload()`/`build_budget_expenses_payload()`)
+  have the identical gap one layer further out - a typo'd `?department=`
+  query param gets the same empty `[]` as a real, empty department.
+  Unlike every prior fix in this family, the response is a bare JSON
+  array with no field to carry a note when it's empty, so closing this
+  means changing the shape to an object (`{"rollovers": [...], "note":
+  ...}` or similar) and updating `static/dashboard.html`'s
+  `loadBudgetRollovers()`/`loadBudgetExpenses()` (and their tests) to
+  match - a real but separable increment, not a one-line addition like
+  today's. Not currently reachable through the dashboard UI itself,
+  since neither `loadBudgetRollovers()` nor `loadBudgetExpenses()`
+  passes a `department` filter today - only a direct API caller or
+  `curl` can hit it. Left for a session of its own.
+- All standing policy-question items from checkpoints 42-119's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, the negation-handling residual
+  limits, `strategy.py`'s `apply_reallocations()` lock-bypass (still no
+  live concurrent caller), checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question, and the
+  `llm_provider.py` mock-provider `_mock_pick_status()` question raised
+  by checkpoint 118) - unchanged, still open. The skill_level gate
+  remains the most actionable owner decision pending.
+
+### Files Modified
+- `main_v2.py` - `budget_history()`/`budget_expenses()` print an
+  unrecognized-department `Note:` line.
+- `tests/test_cli_budget_unknown_department_note.py` - new, 4 tests.
+- `RESEARCH_LOG.md` - Slice 1 re-check entry.
+- `DAILY_PROGRESS.md` - this entry.
+
+---
+
 # Daily Progress Report - December 6, 2026
 
 ## 🔎 CHECKPOINT 119: `main_v2.py`'S CLI `list --status` HAD THE IDENTICAL DISCLOSURE GAP CHECKPOINT 118 CLOSED FOR THE AGENT-FACING TOOL, ONE FUNCTION OVER
