@@ -691,7 +691,13 @@ def test_budget_rollovers_endpoint_exposes_a_real_recorded_rollover():
         budget.period_start = (datetime.utcnow() - timedelta(days=2)).isoformat()
         budget_manager.get_budget("legal")  # drives the overdue rollover
 
-        status, rollovers = server.get("/api/budget-rollovers?department=legal")
+        # "legal" isn't a real DepartmentManager department, so checkpoint
+        # 121's disclosure note fires here too - expected, not a bug: this
+        # test only cares that a real rollover is reported, not that the
+        # department name used to isolate this test's data happens to be
+        # one DepartmentManager recognizes.
+        status, body = server.get("/api/budget-rollovers?department=legal")
+        rollovers = body["rollovers"]
         print(f"  legal-only rollovers: {rollovers}")
         assert status == 200
         assert len(rollovers) >= 1
@@ -699,11 +705,14 @@ def test_budget_rollovers_endpoint_exposes_a_real_recorded_rollover():
         assert newest["department"] == "legal"
         assert newest["spent_in_period"] == 3000
         assert newest["unused_forfeited"] == 1000  # 4000 allocated - 3000 spent
+        assert "not a recognized department name" in body["note"]
 
-        status, all_rollovers = server.get("/api/budget-rollovers")
+        status, all_body = server.get("/api/budget-rollovers")
+        all_rollovers = all_body["rollovers"]
         print(f"  org-wide rollover count: {len(all_rollovers)}")
         assert status == 200
         assert any(r["department"] == "legal" for r in all_rollovers)
+        assert "note" not in all_body  # no department filter -> nothing to disclose
 
 
 def test_dashboard_html_wires_up_the_budget_rollover_panel():
@@ -724,6 +733,10 @@ def test_dashboard_html_wires_up_the_budget_rollover_panel():
         assert "/api/budget-rollovers" in body
 
         script_section = body.split("async function loadBudgetRollovers")[-1].split("async function refreshAll")[0]
+        # checkpoint 121: the route returns {rollovers, note?} now, not a
+        # bare array - pin that the JS unwraps it and surfaces the note.
+        assert "data.rollovers" in script_section
+        assert "data.note" in script_section
         assert "r.department" in script_section
         assert "r.period" in script_section
         assert "r.rolled_at" in script_section
@@ -1195,7 +1208,11 @@ def test_budget_expenses_endpoint_exposes_a_real_recorded_expense():
             description="Contract review", task_id="task-99", agent_id="agent-legal-1"
         )
 
-        status, expenses = server.get("/api/budget-expenses?department=legal_ledger")
+        # "legal_ledger" isn't a real DepartmentManager department either,
+        # so checkpoint 121's disclosure note fires here too - same reason
+        # as test 19 above, not a bug in this test's fixture.
+        status, body = server.get("/api/budget-expenses?department=legal_ledger")
+        expenses = body["expenses"]
         print(f"  legal_ledger-only expenses: {expenses}")
         assert status == 200
         assert len(expenses) >= 1
@@ -1207,11 +1224,14 @@ def test_budget_expenses_endpoint_exposes_a_real_recorded_expense():
         assert newest["task_id"] == "task-99"
         assert newest["agent_id"] == "agent-legal-1"
         assert newest["timestamp"]
+        assert "not a recognized department name" in body["note"]
 
-        status, all_expenses = server.get("/api/budget-expenses")
+        status, all_body = server.get("/api/budget-expenses")
+        all_expenses = all_body["expenses"]
         print(f"  org-wide expense count: {len(all_expenses)}")
         assert status == 200
         assert any(e["department"] == "legal_ledger" for e in all_expenses)
+        assert "note" not in all_body  # no department filter -> nothing to disclose
 
 
 def test_dashboard_html_wires_up_the_expense_panel():
@@ -1233,6 +1253,10 @@ def test_dashboard_html_wires_up_the_expense_panel():
         assert "/api/budget-expenses" in body
 
         script_section = body.split("async function loadBudgetExpenses")[-1].split("async function refreshAll")[0]
+        # checkpoint 121: the route returns {expenses, note?} now, not a
+        # bare array - pin that the JS unwraps it and surfaces the note.
+        assert "data.expenses" in script_section
+        assert "data.note" in script_section
         assert "e.department" in script_section
         assert "e.category" in script_section
         assert "e.amount" in script_section

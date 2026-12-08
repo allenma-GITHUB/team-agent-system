@@ -1,3 +1,206 @@
+# Daily Progress Report - December 8, 2026
+
+## 🔎 CHECKPOINT 121: `/api/budget-rollovers`/`/api/budget-expenses` HAD THE SAME DISCLOSURE GAP AS THE CLI, ONE LAYER FURTHER OUT
+
+### Housekeeping: checkpoint 120's commit existed but `main` and `origin/main` had drifted apart locally
+
+Session started with local `HEAD` detached at `c31a787` ([CHECKPOINT-120]),
+fully validated per its own commit message, while local `main` was still
+at `5874a94` (checkpoint 119) - the same "prior session's work never
+fast-forwarded onto `main`" shape checkpoint 119's own session found and
+fixed for checkpoint 118. Confirmed `c31a787` was a clean fast-forward of
+local `main` (`git log HEAD..main` empty, `git log main..HEAD` showed only
+`c31a787`) before acting: re-ran its test
+(`tests/test_cli_budget_unknown_department_note.py`) and `py_compile`,
+both clean, then ran the full 103-file suite twice back-to-back (clean
+both times) before touching `main` at all. `git checkout main && git
+merge --ff-only c31a787` found `origin/main` **already** at `c31a787` -
+unlike checkpoint 119's case, nothing was actually unpushed this time;
+only the local `main` branch pointer (and the repo's seed-file diffs from
+whatever ran last) were stale. No data loss, nothing to re-push. Restored
+`data/agent_states.json`/`data/performance_metrics.json` to match (they
+were already clean) per CLAUDE.md before starting new work.
+
+### 🔎 Proven live before touching anything
+
+Checkpoint 120's own Next Steps named this exact spot as a deliberate,
+not-yet-fixed gap: `web_server.py`'s `build_budget_rollovers_payload()`/
+`build_budget_expenses_payload()` call straight into the same
+`BudgetManager.rollover_history()`/`recent_expenses()` methods the CLI
+fix wraps, filtering `department` by the identical plain string equality
+with no validation - but surfaced over `/api/budget-rollovers`/
+`/api/budget-expenses` as a bare JSON array, one layer further from the
+CLI than checkpoints 117-120's chain had reached yet.
+
+Confirmed live via the real `DashboardRequestHandler` running on an
+ephemeral port inside an isolated temp directory, with nothing recorded
+for any department:
+
+```
+GET /api/budget-rollovers?department=engineering    -> {"rollovers": []}  # real, genuinely empty
+GET /api/budget-rollovers?department=Engineering     -> {"rollovers": []}  # typo (capital E)
+GET /api/budget-rollovers?department=marketing_ops   -> {"rollovers": []}  # hallucinated department
+```
+
+All three came back byte-for-byte the same shape - identical for
+`/api/budget-expenses` with the same three inputs. Unlike every call
+site checkpoints 117-120 closed, the response was a bare array with
+*nowhere* to put a disclosure: changing that is the reason this was left
+for "a session of its own" rather than folded into checkpoint 120's
+one-line CLI addition.
+
+### 🔧 Fix
+
+**`web_server.py`**: both `build_budget_rollovers_payload()` and
+`build_budget_expenses_payload()` now return a dict
+(`{"rollovers": [...]}` / `{"expenses": [...]}`) instead of a bare list,
+adding a `"note"` key - same message text and condition
+(`department not in DepartmentManager.get_departments()`) as checkpoint
+120's CLI fix, minus the leading "Note: " formatting that only made
+sense for a terminal - whenever a department was supplied and isn't
+real. The list itself, and its ordering, are unchanged either way; an
+unrecognized department still filters to zero matches, never falls back
+to showing everything.
+
+**`static/dashboard.html`**: `loadBudgetRollovers()`/`loadBudgetExpenses()`
+updated to read `data.rollovers`/`data.expenses` from the new object
+shape instead of treating the response itself as the array, and to
+render `data.note` (in the same muted style every other secondary line
+on the page uses) when present. The dashboard never passes
+`?department=` itself today, so `note` is never populated through the
+UI as it stands - this only matters to a direct API caller - but the
+panel-visibility and rendering logic now handles it correctly end to
+end rather than silently dropping it if a department filter is ever
+wired up here later.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+`GET /api/budget-rollovers` and `GET /api/budget-expenses` now return
+an object instead of a bare array - any external caller treating the
+response as a plain list (e.g. calling `.length` or iterating it
+directly) needs updating to read `.rollovers`/`.expenses`. The only
+in-repo caller, `static/dashboard.html`, was updated in the same
+commit. The actual rollover/expense data inside is byte-for-byte
+unchanged; this is a response-shape change plus an additive `note`
+field, not a data change.
+
+### 🧪 Validation
+
+New `tests/test_web_budget_unknown_department_note.py`, 4 tests (mirrors
+`test_cli_budget_unknown_department_note.py`'s structure, against the
+real HTTP server instead of the CLI): (1) four typo'd/hallucinated
+departments each get the note on both routes, naming the bad value and
+every real department, with the list itself still `[]`; (2) a real,
+genuinely-empty department (`"design"`) gets no note on either route;
+(3) a real department (`"engineering"`) with a real recorded expense
+*and* a real forced rollover (same backdating technique
+`test_budgets.py`/checkpoint 120's test use) still reads cleanly with no
+note; (4) no `?department=` query param at all is unaffected. Confirmed
+the test catches the regression: `git stash`'d the `web_server.py`
+change and re-ran the file directly - failed immediately and
+deterministically (`AssertionError: no disclosure for unrecognized
+department 'Engineering'`); `git stash pop` restored the fix.
+
+Also updated the two existing `test_web_server.py` tests this response-
+shape change would otherwise have broken (tests 19/20 for rollovers,
+35/36 for expenses): both used department names (`"legal"`,
+`"legal_ledger"`) chosen only to isolate their own fixtures from the
+rest of the shared `budget_manager` singleton, so - being unrecognized
+by `DepartmentManager` - they now correctly get the same disclosure
+note too; asserted that explicitly rather than treating it as
+incidental. The org-wide (`?department=` absent) calls in both tests
+assert `"note" not in body`, pinning that the fix is additive-only.
+Tests 20/36 (frontend wiring) gained assertions that the JS unwraps
+`data.rollovers`/`data.expenses`/`data.note` from the new shape.
+
+`python3 -m py_compile` clean on `web_server.py` and both test files.
+`import main_v2, agent_decisions, agent_state, task_executor_v2,
+workflows, web_server, budgets, departments, performance, core,
+strategy, tools, llm_provider, visualization` clean. Full
+`tests/test_*.py` suite (104 files including the new one) run twice
+back-to-back from a clean `data/` state - all green both times.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed every generated `data/budgets.json`/`data/workflows.json` after
+every run, per CLAUDE.md.
+
+### 🔬 Research (Slice 6: security advisories touching `http.server`)
+
+Checkpoint 120's entry claimed slice 2 was next in rotation; checked
+that against the full six-slice date table in `RESEARCH_LOG.md` rather
+than trusting it, and it was wrong - slice 6 (last full check
+2026-11-29) is a day older than slice 4 (2026-11-30) and five days
+older than slice 2 (2026-12-04). The rotation's forward-looking pointer
+silently dropped slice 6 starting with the 2026-11-30 entry, which
+updated it by comparing only the slices it happened to name. Picked the
+genuinely oldest slice instead. **Found one new CVE since 2026-11-29**
+(CVE-2026-15806, `urllib.request.HTTPPasswordMgr` leaking credentials
+across URL schemes) - confirmed not applicable: grepped the whole
+non-test codebase for `import urllib`, `HTTPPasswordMgr`,
+`import webbrowser`, and every decompression module; zero matches -
+`web_server.py` only ever acts as an HTTP *server*, nothing here makes
+an outbound request at all. 2026-11-29's original findings
+(`http.client`/`http.cookies`/`wsgiref` CVEs) re-confirmed still
+inapplicable for the same reason as before. **No code or dependency
+change.** Full detail, sources, and the corrected rotation pointer (now
+slice 4) in `RESEARCH_LOG.md`'s 2026-12-08 entry.
+
+### 📝 Next Steps
+
+- **Closed this session**: `web_server.py`'s `/api/budget-rollovers` and
+  `/api/budget-expenses` routes gave a typo'd or hallucinated
+  `?department=` the same unlabeled empty array as a real, genuinely-
+  empty department - the fifth call site of the checkpoint 117-120 bug
+  family, and the last one named in any open Next Steps list. Closed by
+  changing the response shape to an object carrying the same disclosure
+  note, with the dashboard JS updated to match.
+- No new deliberately-skipped spot was found this session for this bug
+  family. A future session auditing a module not yet covered by
+  checkpoints 117-121 (the pattern: a categorical filter checked by
+  plain string/dict-key equality with no validation against the real
+  known values) may still turn up a sixth site - worth a quick grep
+  pass (`== department`, `== status`, `.get(status)` etc.) before
+  assuming the family is fully closed.
+- Next session's research slice should be slice 4 (durable execution),
+  per the corrected rotation above - not slice 2, which checkpoint 120
+  had wrongly named.
+- All standing policy-question items from checkpoints 42-120's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, the negation-handling residual
+  limits, `strategy.py`'s `apply_reallocations()` lock-bypass (still no
+  live concurrent caller), checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question, and the
+  `llm_provider.py` mock-provider `_mock_pick_status()` question raised
+  by checkpoint 118) - unchanged, still open. The skill_level gate
+  remains the most actionable owner decision pending.
+
+### Files Modified
+- `web_server.py` - `build_budget_rollovers_payload()`/
+  `build_budget_expenses_payload()` return `{"rollovers"/"expenses": [...],
+  "note"?: ...}` instead of a bare list.
+- `static/dashboard.html` - `loadBudgetRollovers()`/`loadBudgetExpenses()`
+  updated to unwrap the new response shape and render the note.
+- `tests/test_web_budget_unknown_department_note.py` - new, 4 tests.
+- `tests/test_web_server.py` - tests 19/20/35/36 updated for the new
+  response shape and disclosure note.
+- `RESEARCH_LOG.md` - Slice 6 re-check entry, with the corrected
+  rotation pointer.
+- `DAILY_PROGRESS.md` - this entry.
+
+---
+
 # Daily Progress Report - December 7, 2026
 
 ## 🔎 CHECKPOINT 120: `budget history`/`budget expenses` HAD THE SAME DISCLOSURE GAP AS `list --status`, ONE MORE CLI SURFACE OVER

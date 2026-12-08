@@ -18,6 +18,70 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-08 — Slice 6 re-check: security advisories touching `http.server` (ROTATION POINTER WAS WRONG; NOTHING NEW APPLIES)
+
+Checkpoint 120's entry named slice 2 (last full check 2026-12-04) as
+"now the least-recently-checked full slice for the next session" -
+checked that against the actual date table before trusting it, per
+this project's "prove it, don't fabricate" rule, rather than following
+a prior session's restated claim without re-deriving it (the same
+discipline checkpoint 118's entry names as the reason to verify rather
+than assume). It's wrong: slice 6 (security advisories) was last fully
+checked **2026-11-29**, a day older than slice 4's 2026-11-30 and five
+days older than slice 2's 2026-12-04. The 2026-11-30 entry's own
+closing line ("slice 5 is now the least-recently-checked slot") is
+where slice 6 silently fell out of the rotation's forward-looking
+pointer - it compared only against the slices it happened to name, not
+the full six-slice table, and every session since copied that forward
+without re-deriving it. Checked all six slices' last-full-check dates
+directly against RESEARCH_LOG's own section headers to confirm: 6
+(11-29) < 4 (11-30) < 2 (12-04) < 3 (12-05) < 5 (12-06) < 1 (12-07).
+Picked slice 6, the genuinely oldest, not slice 2.
+
+**Found one new 2026 CVE since 2026-11-29's check, in a module this
+project doesn't touch.** CVE-2026-15806: `urllib.request.HTTPPasswordMgr`
+sent credentials added for one URL scheme (e.g. `https://`) to requests
+against the same host over a different scheme (e.g. `http://`) -
+disclosed via an oss-security post, dated after 2026-11-29's check.
+Confirmed not applicable: grepped the whole codebase (excluding
+`tests/`) for `import urllib`, `HTTPPasswordMgr`, `import webbrowser`,
+and the decompression modules (`zlib`/`gzip`/`bz2`/`lzma`) - zero
+matches anywhere in shipped code. `web_server.py` only ever acts as an
+HTTP *server* (`http.server.ThreadingHTTPServer`); nothing in this
+project makes an outbound HTTP request, let alone one carrying stored
+credentials. (Tests use `urllib.request.urlopen()` as a plain,
+credential-free client against the test server itself - unaffected
+either way, and not shipped code regardless.) Also checked two other
+2026 advisories search surfaced for unrelated stdlib modules -
+CVE-2026-6100 (use-after-free in a decompression module) and
+CVE-2026-4786 (command injection via `webbrowser.open()`) - same
+result, neither module imported anywhere.
+
+**2026-11-29's original findings re-confirmed inapplicable, nothing new
+on them:** CVE-2026-1502 (`http.client` proxy-tunnel CR/LF), CVE-2026-0672
+(`http.cookies.Morsel` header injection), CVE-2026-0865
+(`wsgiref.headers.Headers` newline injection) - this project uses none
+of `http.client` as a client, `http.cookies`, or `wsgiref`. Re-checked
+`web_server.py`'s three `send_header()` call sites directly (still only
+`_send_json`/`_send_html`): still only static literals or a
+server-computed `Content-Length`, nothing request-derived, so the
+CRLF-injection class the 2026-11-29 entry described still has no entry
+point here. Running Python 3.13.18 in this environment this time
+(3.11.18 on 2026-11-29) - newer than every cited CVE's fix version, for
+reference, though it doesn't matter given none of the vulnerable code
+paths are reachable.
+
+**No code change. No dependency change.** Slice 4 (durable execution,
+last full check 2026-11-30) is now the genuinely least-recently-checked
+slot - confirmed against the corrected table above, not restated from
+a prior entry's own pointer. Flagging this explicitly so the next
+session trusts the full date table over whatever the newest entry's
+closing line says, the same way this session just did.
+
+Sources: [CVE-2026-1502](https://cve.circl.lu/vuln/CVE-2026-1502), [oss-security: urllib.request.HTTPPasswordMgr cross-scheme credential disclosure (CVE-2026-15806)](https://www.openwall.com/lists/oss-security/2026/08/18/3), [python.org security-announce 2026-04](https://mail.python.org/archives/list/security-announce@python.org/2026/4/), [CVE-2026-3644 http.cookies](https://www.rapid7.com/db/vulnerabilities/cve-2026-3644/), [CVE-2026-0865 wsgiref (Debian tracker)](https://security-tracker.debian.org/CVE-2026-0865)
+
+---
+
 ## 2026-12-07 — Slice 1 re-check: model/provider landscape (NOTHING CHANGED)
 
 Slice 1 (last full check 2026-11-27) was the least-recently-checked full

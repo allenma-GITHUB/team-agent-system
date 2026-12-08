@@ -187,7 +187,7 @@ def build_workflows_payload() -> list:
     return [workflow_engine.get_status(i.instance_id) for i in workflow_engine.list_instances()]
 
 
-def build_budget_rollovers_payload(department=None) -> list:
+def build_budget_rollovers_payload(department=None) -> dict:
     """Every recorded BudgetManager.rollover_log entry, newest first - the
     read surface checkpoint 77's own session named and deliberately left
     for later: `days_until_rollover` (in build_status_payload above) shows
@@ -196,11 +196,28 @@ def build_budget_rollovers_payload(department=None) -> list:
     persisted "rollovers" array in data/budgets.json - no CLI command or
     API route surfaced it. Mirrors main_v2.py's `budget history` command
     exactly, both calling straight into rollover_history() so neither can
-    drift from the other."""
-    return [asdict(r) for r in budget_manager.rollover_history(department)]
+    drift from the other.
+
+    Checkpoint 120 closed this same disclosure gap for the CLI
+    (`budget history`/`budget expenses`): rollover_history() filters
+    `department` by plain string equality with no validation, so a typo'd
+    or hallucinated name ("Engineering", "marketing_ops") came back with
+    the exact same empty list a real, genuinely-unstaffed department
+    would. That's why this returns a dict (`{"rollovers": [...]}`) rather
+    than the bare list it used to - a "note" key is the only way to carry
+    the same disclosure the CLI prints, and a bare array has nowhere to
+    put it."""
+    payload = {"rollovers": [asdict(r) for r in budget_manager.rollover_history(department)]}
+    if department and department not in DepartmentManager.get_departments():
+        payload["note"] = (
+            f"'{department}' is not a recognized department name - expected "
+            f"one of {', '.join(DepartmentManager.get_departments())}. The "
+            "result above may just mean the filter doesn't match anything real."
+        )
+    return payload
 
 
-def build_budget_expenses_payload(department=None) -> list:
+def build_budget_expenses_payload(department=None) -> dict:
     """Every recorded BudgetManager.expense_log entry, newest first - the
     read surface budgets.py's recent_expenses() docstring names as the
     "ledger behind the aggregate": /api/report's expense_breakdown already
@@ -208,8 +225,16 @@ def build_budget_expenses_payload(department=None) -> list:
     dollar, and why, had no API route of its own. Mirrors
     build_budget_rollovers_payload() exactly, both calling straight
     through to the BudgetManager method so this can't drift from the
-    CLI's `budget expenses` output."""
-    return [asdict(e) for e in budget_manager.recent_expenses(department)]
+    CLI's `budget expenses` output - the dict shape and disclosure note
+    are the same fix, for the same reason."""
+    payload = {"expenses": [asdict(e) for e in budget_manager.recent_expenses(department)]}
+    if department and department not in DepartmentManager.get_departments():
+        payload["note"] = (
+            f"'{department}' is not a recognized department name - expected "
+            f"one of {', '.join(DepartmentManager.get_departments())}. The "
+            "result above may just mean the filter doesn't match anything real."
+        )
+    return payload
 
 
 def build_strategy_payload() -> list:

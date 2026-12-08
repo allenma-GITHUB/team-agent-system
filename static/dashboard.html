@@ -868,13 +868,22 @@ async function loadStrategy() {
 // was the only rollover-related thing a human could see. Hidden entirely
 // when nothing has rolled over yet, same convention as the Strategic
 // Reallocation panel above.
+//
+// /api/budget-rollovers returns an object ({rollovers: [...], note?: ...})
+// rather than a bare array as of checkpoint 121, carrying the same
+// unrecognized-department disclosure checkpoint 120 gave the CLI - this
+// page never passes ?department= itself, so `note` is normally absent, but
+// a direct caller filtering by a typo'd department gets it instead of a
+// confident-looking empty list.
 async function loadBudgetRollovers() {
-  const rollovers = await api("/api/budget-rollovers");
+  const data = await api("/api/budget-rollovers");
+  const rollovers = data.rollovers;
   const panel = $("#rollover-panel");
-  panel.hidden = rollovers.length === 0;
+  panel.hidden = rollovers.length === 0 && !data.note;
   if (panel.hidden) return;
 
-  $("#rollover-list").innerHTML = rollovers.map(r => `<div class="workflow-card">
+  const note = data.note ? `<div class="muted" style="font-size:12px;">${escapeHtml(data.note)}</div>` : "";
+  $("#rollover-list").innerHTML = note + rollovers.map(r => `<div class="workflow-card">
     <div><strong>${escapeHtml(r.department)}</strong> (${escapeHtml(r.period)}) rolled over at ${escapeHtml(r.rolled_at)}</div>
     <div class="muted" style="font-size:12px;">spent ${money(r.spent_in_period)}, forfeited ${money(r.unused_forfeited)} - period started ${escapeHtml(r.period_start)}</div>
   </div>`).join("");
@@ -887,13 +896,18 @@ async function loadBudgetRollovers() {
 // the report panel) ever reached a human; the individual ledger entries
 // behind that total had no read surface of their own. Hidden entirely
 // when nothing has been spent yet, same convention as the panels above.
+//
+// Same object-shaped response and disclosure note as loadBudgetRollovers()
+// above, for the same reason (checkpoint 121).
 async function loadBudgetExpenses() {
-  const expenses = await api("/api/budget-expenses");
+  const data = await api("/api/budget-expenses");
+  const expenses = data.expenses;
   const panel = $("#expense-panel");
-  panel.hidden = expenses.length === 0;
+  panel.hidden = expenses.length === 0 && !data.note;
   if (panel.hidden) return;
 
-  $("#expense-list").innerHTML = expenses.map(e => `<div class="workflow-card">
+  const note = data.note ? `<div class="muted" style="font-size:12px;">${escapeHtml(data.note)}</div>` : "";
+  $("#expense-list").innerHTML = note + expenses.map(e => `<div class="workflow-card">
     <div><strong>${escapeHtml(e.department)}</strong> ${escapeHtml(e.category)}: ${money(e.amount)} <span class="muted" style="font-size:12px;">(${escapeHtml(e.timestamp)})</span></div>
     <div class="muted" style="font-size:12px;">agent=${escapeHtml(e.agent_id || "-")} task=${escapeHtml(e.task_id || "-")}${e.description ? " - " + escapeHtml(e.description) : ""}</div>
   </div>`).join("");
