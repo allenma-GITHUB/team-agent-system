@@ -18,6 +18,47 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-09 — Slice 4 re-check: Temporal / durable execution (TWO MISSED ITEMS FOUND; TRIGGER CONDITION STILL DOESN'T HOLD)
+
+Checkpoint 121's Next Steps named slice 4 as next in rotation per the
+corrected six-slice date table it derived (slice 4 last fully checked
+2026-11-30, the genuinely oldest remaining slot once slice 6 was
+re-checked that session) - took that at face value since it was
+derived from the full table, not restated from a single prior entry's
+own closing line, matching the discipline the 2026-12-08 entry itself
+asked the next session to apply.
+
+Searched "Temporal.io news December 2026" and cross-checked against
+2026-11-30's own sourced findings. **Two real items the 2026-11-30
+entry missed, both dated *before* that check (2026-11-12 and
+2026-11-17/18) but absent from its sources** - Temporal named to the
+inaugural 2026 AI 100 list (2026-11-12), and Temporal Cloud on Azure
+reaching Public Preview (2026-11-17 blog post / 2026-11-18 changelog
+entry). Neither changes this project's answer: the AI 100 listing is a
+press mention with no technical content, and Temporal Cloud on Azure
+is a new *hosting* option for the same durable-workflow/replay
+offering 2026-11-30's entry already judged orthogonal to
+`workflows.py`'s in-process task sequencing - it adds a cloud, not a
+capability. CLAUDE.md's "zero third-party dependencies" constraint and
+the slice's own trigger condition ("relevant only if Postgres is ever
+on the table," per `DAILY_ROUTINE_PROMPT.md`) are both unaffected: no
+durable-storage dependency is on the table for this project today, so
+this remains a would-adopt-if-ever question, not a current gap.
+
+No funding news since the $550M Series E (2026-09-14, already recorded
+2026-11-30) - the November Durable Digest's "upcoming December
+schedule" line is forward-looking announcements, not news yet.
+
+**No code change. No dependency change.** Checked this against every
+slice's own dated header rather than restating a prior entry's closing
+line: 2 (12-04) < 3 (12-05) < 5 (12-06) < 1 (12-07) < 6 (12-08) < 4
+(12-09, this entry). Slice 2 (MCP spec changes) is now the genuinely
+least-recently-checked slot for the next session.
+
+Sources: [temporal.io/news](https://temporal.io/news), [Durable Digest: November highlights](https://temporal.io/blog/durable-digest-november-highlights), [temporal.io/blog](https://temporal.io/blog), [temporal.io/changelog](https://temporal.io/changelog)
+
+---
+
 ## 2026-12-08 — Slice 6 re-check: security advisories touching `http.server` (ROTATION POINTER WAS WRONG; NOTHING NEW APPLIES)
 
 Checkpoint 120's entry named slice 2 (last full check 2026-12-04) as

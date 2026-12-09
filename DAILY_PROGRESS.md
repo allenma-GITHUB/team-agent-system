@@ -1,3 +1,224 @@
+# Daily Progress Report - December 9, 2026
+
+## 🔎 CHECKPOINT 122: `/api/workflow/approve`'S `approved` FIELD TURNED A REJECTION SENT AS THE STRING `"false"` INTO A SILENT APPROVAL
+
+### Audit first: checked whether checkpoint 121's disclosure-gap family had a sixth site, per its own Next Steps
+
+Checkpoint 121 left one explicit thing to check before assuming the
+"hallucinated/typo'd categorical filter returns the same silent empty
+result as a real, genuinely-empty value" bug family (checkpoints
+117-121) was fully closed: a grep pass for `== department`, `==
+status`, `.get(status)` and similar plain-equality categorical filters
+across every non-test `.py` file. Ran that pass (also widened to
+`== role`, `== skill`, `== agent_id`, `== category`). Every hit traced
+back to one of: already fixed (`main_v2.py:187`'s `list --status`,
+checkpoint 119; `tools.py:324`'s `list_tasks`, checkpoint 118), safe
+because the input is always a real department pulled from
+`DepartmentManager.get_departments()`'s own canonical loop rather than
+free-form caller input (`main_v2.show_status()`,
+`web_server.build_status_payload()`, `budgets.py`'s
+`CapacityManager.snapshot()`/`recommend_actions()` call sites), or a
+documented mechanism that requires a real registered agent either way
+(`workflows.py`'s `_approver_qualifies()`). `tools.py`'s `delegate_to`
+tool already validates `department not in valid_departments` and
+raises before ever reaching the delegation dispatcher, so a
+model-hallucinated department there gets an immediately correctable
+error, not a silent no-op. **The family is confirmed closed** - no
+sixth site exists today. Spent further effort checking that the
+several "standing policy question" items parked in old Next Steps
+lists (`departments.py`'s `get_staff_count()`/`get_staff_range()`/
+`get_monthly_budget()` hardcoded fallbacks, `strategy.py`'s
+`apply_reallocations()` lock-bypass, `core.py`'s dead
+`agent_registry`/`skill_registry`) were each still exactly what they
+were last recorded as - true in each case, so none of them were today's
+finding either.
+
+### 🔎 Proven live before touching anything
+
+With the known bug family closed, searched for a fresh defect in the
+same "fabricated confidence" spirit this project's past checkpoints
+have found (27/28/34 et al.) in code not yet named by any existing
+checkpoint or Next Steps item. Found it in `web_server.py`: three
+handlers read a yes/no JSON request field with
+`bool(body.get(key, default))` -
+`_handle_workflow_approve`'s `approved` (default `True`),
+`_handle_process`'s `sequential` (default `False`), and
+`_handle_agent_run`'s `full_output` (default `False`). Python's
+`bool()` on any non-empty **string** - including the string `"false"`
+- is `True`. A caller that sends the JSON string `"false"` instead of
+the JSON boolean `false` (plausible from a hand-built payload,
+stringified HTML form data, or a script/agent constructing JSON from
+text rather than a native JSON encoder) gets silently treated as
+`"true"`.
+
+For `approved` this lands squarely on the project's signature bug
+pattern, just via a type-trust gap instead of a status-field gap: a
+**rejection** sent as `"false"` **actually approves** the step, and the
+response reports a clean success. Confirmed live via the real
+`DashboardRequestHandler` running on an ephemeral port inside an
+isolated temp directory, with a real `tech_lead` agent registered (the
+`bug_fix` template's `verify` step names its `approval_role` by exact
+agent_id, the same identity scheme `test_web_server.py`'s own approval
+test already uses) and a real workflow instance driven to a step
+genuinely `awaiting_approval`:
+
+```
+POST /api/workflow/approve  body: {..., "approved": "false"}
+-> HTTP 200
+-> step_statuses["verify"] == "approved"
+-> log: "✓ Step verify approved by tech_lead"
+```
+
+Sending a rejection approved the step and said so with a checkmark.
+`sequential`/`full_output` carry the identical defect, lower stakes
+(they only pick parallel-vs-serial task processing and
+summary-vs-full-trace agent-run output, neither gates anything
+authorization-shaped) - fixed together with one shared helper rather
+than three separate patches, since it's the same root cause everywhere
+it appears. No existing `_parse_bool`/`strtobool`-style helper existed
+anywhere in the repo (`web_server.py`, `main_v2.py`, `tools.py`) to
+have simply failed to be called - this was a genuine gap, not a missed
+call to something already fixed.
+
+### 🔧 Fix
+
+**`web_server.py`**: added `_parse_bool(value, field_name)`, which
+requires `value` already be a real Python `bool` (what a genuine JSON
+`true`/`false` decodes to) and raises `ValueError` naming the bad value
+for anything else - including the strings `"false"`/`"true"`, the
+integers `0`/`1`, or an explicit `null`. A **missing** key is
+unaffected: each handler still passes its own `True`/`False` default
+into the same function, and a real Python bool passed straight through
+satisfies the check trivially, so a caller that omits the field keeps
+exactly the behavior it had before. All three call sites now call
+`_parse_bool()` and turn a `ValueError` into the same
+`{"error": ...}`/400 response shape every other input-validation
+failure in this file already uses (see `estimated_hours`,
+`max_iterations`) - no new response shape, no new error-handling
+convention.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+Before this fix, `POST /api/workflow/approve`, `/api/process`, and
+`/api/agent-run` accepted **any** JSON value for `approved`/
+`sequential`/`full_output` and silently coerced it with Python's
+`bool()` - a non-boolean value other than an empty string, `0`, `0.0`,
+`[]`, `{}`, or `null` was treated as `true` regardless of its actual
+content. After this fix, those three fields accept **only** a real
+JSON boolean (`true`/`false`) or omission; any other value (a string,
+a number, an object, an array, explicit `null`) now gets a 400 with a
+message naming the field and the bad value, instead of being silently
+coerced. The only caller in this repo, `static/dashboard.html`, has
+always sent real JS booleans (serialized to real JSON booleans) for
+all three fields and is unaffected. A caller that was relying on
+sending a non-boolean value and getting it coerced one particular way
+needs updating to send a real boolean - that is exactly the
+previously-silent miscoercion this fix closes, so there is no
+backward-compatible way to keep both behaviors.
+
+### 🧪 Validation
+
+New `tests/test_web_boolean_field_coercion.py`, 4 tests, run twice
+back-to-back (no hidden cross-run state): (1) the headline case -
+`{"approved": "false"}` on a step genuinely awaiting approval now
+returns 400 naming `approved`, and the step is still
+`awaiting_approval` afterward (confirmed via `GET /api/workflows`,
+not just the absence of an error) rather than silently flipped; (2) a
+real Python/JSON `False` still rejects, a real `True` still approves,
+and an **omitted** `approved` key still falls back to the documented
+default (`True`) - proving the stricter check doesn't break any
+legitimate caller; (3) `/api/process`'s `sequential` rejects the
+string `"false"` the same way, while a real bool or an omitted key
+both still return 200; (4) `/api/agent-run`'s `full_output` rejects
+the string `"false"` the same way. Confirmed the test catches the
+regression: `git stash`'d the `web_server.py` change and re-ran the
+test file directly - failed immediately and deterministically
+(`approved="false"` returned HTTP 200 with
+`step_statuses["verify"] == "approved"` and
+`"✓ Step verify approved by tech_lead"` in the log, exactly the live
+repro above); `git stash pop` restored the fix.
+
+`python3 -m py_compile` clean on `web_server.py` and the new test file.
+`import main_v2, agent_decisions, agent_state, task_executor_v2,
+workflows, web_server, budgets, departments, performance, core,
+strategy, tools, llm_provider, visualization` clean. Full
+`tests/test_*.py` suite (105 files including the new one) run twice
+back-to-back from a clean `data/` state - all green both times.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed the generated `data/budgets.json`/`data/workflows.json`
+afterward, per CLAUDE.md.
+
+### 🔬 Research (Slice 4: Temporal / durable execution)
+
+Per checkpoint 121's corrected rotation, slice 4 was the
+least-recently-checked slice (last full check 2026-11-30). Re-checked
+it: found two real Temporal items the 2026-11-30 entry's sources
+missed (Temporal named to the inaugural 2026 AI 100 list, 2026-11-12;
+Temporal Cloud reaching Public Preview on Azure, 2026-11-17/18) -
+neither changes this project's answer, since the slice's own trigger
+condition ("relevant only if Postgres is ever on the table," per
+`DAILY_ROUTINE_PROMPT.md`) still doesn't hold and CLAUDE.md's
+zero-dependency constraint is unaffected regardless of what a durable-
+execution vendor ships. **No code or dependency change.** Full detail,
+sources, and the corrected rotation pointer (now slice 2) in
+`RESEARCH_LOG.md`'s 2026-12-09 entry.
+
+### 📝 Next Steps
+
+- **Closed this session**: `web_server.py`'s `/api/workflow/approve`
+  (`approved`), `/api/process` (`sequential`), and `/api/agent-run`
+  (`full_output`) no longer coerce an arbitrary JSON value with Python's
+  `bool()` - each now requires a real boolean or omission, via a new
+  shared `_parse_bool()` helper, and rejects anything else with a 400
+  naming the bad value.
+- **Confirmed closed this session**: the checkpoint 117-121 disclosure-
+  gap bug family (hallucinated/typo'd categorical filter returning the
+  same silent empty result as a real-but-empty value) has no sixth
+  call site anywhere in the non-test codebase - checked via a grep
+  pass across every plausible categorical-equality shape
+  (`department`/`status`/`role`/`skill`/`agent_id`/`category`), not
+  just the shape checkpoints 117-121 happened to hit. A future session
+  should not re-open this search without a new, specific lead.
+- Next session's research slice should be slice 2 (MCP spec changes),
+  per the corrected rotation above - not slice 5, which would be the
+  oldest only if slice 4's 2026-11-30 check and slice 6's 2026-12-08
+  check are ignored.
+- All standing policy-question items from checkpoints 42-121's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()`/`get_monthly_budget()` hardcoded-fallback-for-
+  unknown-department note, the negation-handling residual limits,
+  `strategy.py`'s `apply_reallocations()` lock-bypass (still no live
+  concurrent caller), checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question, and the
+  `llm_provider.py` mock-provider's never-filters-`list_tasks`-by-
+  `status` design question raised by checkpoint 118) - unchanged,
+  still open. The skill_level gate remains the most actionable owner
+  decision pending.
+
+### Files Modified
+- `web_server.py` - added `_parse_bool()`; `_handle_workflow_approve`/
+  `_handle_process`/`_handle_agent_run` now use it instead of
+  `bool(body.get(...))` and return 400 on a non-boolean value.
+- `tests/test_web_boolean_field_coercion.py` - new, 4 tests.
+- `RESEARCH_LOG.md` - Slice 4 re-check entry, with the corrected
+  rotation pointer.
+- `DAILY_PROGRESS.md` - this entry.
+
+---
+
 # Daily Progress Report - December 8, 2026
 
 ## 🔎 CHECKPOINT 121: `/api/budget-rollovers`/`/api/budget-expenses` HAD THE SAME DISCLOSURE GAP AS THE CLI, ONE LAYER FURTHER OUT

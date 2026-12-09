@@ -89,6 +89,30 @@ def _run_capturing_stdout(fn, *args, **kwargs):
         return result, buf.getvalue()
 
 
+def _parse_bool(value, field_name: str) -> bool:
+    """Require a real JSON boolean for a yes/no request field instead of
+    coercing whatever was sent.
+
+    Every boolean-flag handler used to do `bool(body.get(key, default))`.
+    Python's bool() on any non-empty string - including the string
+    "false" - is True, so a client that sent the JSON string "false"
+    instead of the JSON boolean false (plausible from a hand-built
+    payload, stringified form data, or a script/agent constructing JSON
+    from text) got silently treated as "true". For `approved` on
+    /api/workflow/approve that means a rejection sent as "false" actually
+    approves the step and reports a clean success - the same
+    fabricated-confidence shape as this project's signature bug family
+    (checkpoints 27/28/34), just via a type-trust gap instead of a
+    status-field gap. Rejecting anything that isn't already a real bool
+    closes that gap for every caller at once, including a missing key:
+    body.get(key, default) hands back `default` itself here, and a
+    caller's own True/False default is already a real bool.
+    """
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a boolean (true/false), got {value!r}")
+    return value
+
+
 def build_status_payload() -> dict:
     """Mirrors main_v2.show_status(), structured as JSON instead of printed."""
     tasks = _tasks()
@@ -389,7 +413,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"task": task, "log": log}, status=201)
 
     def _handle_process(self, body: dict):
-        sequential = bool(body.get("sequential", False))
+        try:
+            sequential = _parse_bool(body.get("sequential", False), "sequential")
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
         _, log = _run_capturing_stdout(main_v2.process_tasks, parallel=not sequential)
         self._send_json({"tasks": [_task_summary(t) for t in _tasks()], "log": log})
 
@@ -423,7 +451,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": f"max_iterations must be at least 1, got {max_iterations}"}, status=400)
             return
 
-        full_output = bool(body.get("full_output", False))
+        try:
+            full_output = _parse_bool(body.get("full_output", False), "full_output")
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
 
         _, log = _run_capturing_stdout(
             main_v2.run_agent, question, max_iterations=max_iterations, full_output=full_output)
@@ -513,7 +545,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if not step_id or not approver_id:
             self._send_json({"error": "step_id and approver_id are required"}, status=400)
             return
-        approved = bool(body.get("approved", True))
+        try:
+            approved = _parse_bool(body.get("approved", True), "approved")
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
 
         _, log = _run_capturing_stdout(
             main_v2.workflow_approve, instance_id, step_id, approver_id, approved)
