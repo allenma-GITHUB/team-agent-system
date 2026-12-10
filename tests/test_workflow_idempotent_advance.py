@@ -85,6 +85,10 @@ def test_step_still_approves_normally_after_repeated_advance_calls():
     engine.get_next_step(instance.instance_id)  # the repeated call that used to corrupt things
     engine.get_next_step(instance.instance_id)
 
+    # approve_step() now requires the step's work to actually be done first
+    # (AWAITING_APPROVAL), the same precondition the real CLI/dashboard flow
+    # always satisfies via execute_step() before ever approving.
+    engine.complete_step(instance.instance_id, "spend", {})
     ok, reason = engine.approve_step(instance.instance_id, "spend", approved=True, approver_id="test_approver")
     budget = budgets.get_budget(department)
     print(f"  Approved: {ok}, spent: ${budget.spent:,.2f}, reserved: ${budget.reserved_total():,.2f}")

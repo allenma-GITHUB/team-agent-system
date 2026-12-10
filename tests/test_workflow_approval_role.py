@@ -62,6 +62,11 @@ def _instance_with_role_gated_step(engine: WorkflowEngine, workflow_id: str, rol
     instance = engine.create_instance(workflow_id, {})
     engine.start_instance(instance.instance_id)
     engine.get_next_step(instance.instance_id)  # advances "gate" to IN_PROGRESS
+    # approve_step() now requires the step to actually be AWAITING_APPROVAL
+    # (real work done, decision pending) before recording a decision on it -
+    # complete_step() is what gets it there, the same precondition the real
+    # CLI/dashboard flow always satisfies via execute_step() first.
+    engine.complete_step(instance.instance_id, "gate", {"done": True})
     return instance
 
 
@@ -77,7 +82,7 @@ def test_no_approver_rejected():
     ok, reason = engine.approve_step(instance.instance_id, "gate", approved=True)
     print(f"  ok={ok}, reason={reason!r}")
     assert ok is False
-    assert instance.step_status["gate"] == StepStatus.IN_PROGRESS
+    assert instance.step_status["gate"] == StepStatus.AWAITING_APPROVAL
 
 
 def test_wrong_role_rejected():
@@ -89,7 +94,7 @@ def test_wrong_role_rejected():
     ok, reason = engine.approve_step(instance.instance_id, "gate", approved=True, approver_id="random_eng")
     print(f"  ok={ok}, reason={reason!r}")
     assert ok is False
-    assert instance.step_status["gate"] == StepStatus.IN_PROGRESS
+    assert instance.step_status["gate"] == StepStatus.AWAITING_APPROVAL
 
 
 def test_unregistered_name_matching_role_rejected():

@@ -18,6 +18,43 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-10 — Slice 2 re-check: MCP spec changes (NOTHING CHANGED)
+
+Checkpoint 122's Next Steps named slice 2 as next in rotation. Verified
+against the full six-slice date table rather than trusting that forward
+pointer on its own (2 (12-04) < 3 (12-05) < 5 (12-06) < 1 (12-07) < 6
+(12-08) < 4 (12-09)) - slice 2 is indeed the genuinely oldest.
+
+**Finding: still nothing newer than 2026-07-28.** Searched "Model Context
+Protocol MCP specification changelog December 2026". A Microsoft MCP
+security guide (dated 2026-11-26) confirms 2026-07-28 remains the current
+revision, with the next two targeted for 2027-03-30 and 2027-09-28
+(SEP-3398's March/September cadence) - no slippage since 2026-12-04's
+check. Same shape already on record: stateless design (no `initialize`
+handshake; version/capabilities ride in each request's `_meta` instead),
+`extensions` capability field, OTel trace context keys in `_meta`
+(SEP-414), required `Mcp-Method`/`Mcp-Name` headers on Streamable HTTP
+POSTs (SEP-2243), and the resource-not-found error code moving from
+-32002 to -32602 to align with JSON-RPC. One new, narrow item since
+2026-12-04: a 2026-11-09 dated update bumped the *draft* CIMD reference
+from -00 to -03 for CIMD implementations - documentation-only, not part
+of the released 2026-07-28 text (which still cites -00), so it changes
+nothing here either.
+
+Nothing here changes the standing answer: exposing this system as an MCP
+server (stdio, JSON-RPC, zero new dependency) remains the same cheap,
+high-value, not-yet-built, not-blocked candidate every prior check of
+this slice has identified - still nobody's asked for it, so still not
+built.
+
+**No code change. No dependency change.** Slice 3 (agent frameworks -
+org/budget/capacity modeling, last checked 2026-12-05) is now the
+least-recently-checked slot for the next session.
+
+Sources: [Microsoft MCP Azure Security Guide - What's new](https://microsoft.github.io/mcp-azure-security-guide/whats-new/), [MCP release candidate rewrite](https://thenewstack.io/mcp-release-candidate-rewrite/), [MCP spec version tracker](https://nhimg.org/mcp-spec-version-tracker), [2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
+
+---
+
 ## 2026-12-09 — Slice 4 re-check: Temporal / durable execution (TWO MISSED ITEMS FOUND; TRIGGER CONDITION STILL DOESN'T HOLD)
 
 Checkpoint 121's Next Steps named slice 4 as next in rotation per the

@@ -79,7 +79,11 @@ def test_retry_succeeds_once_budget_is_topped_up():
     print(f"  Reserved after successful retry: ${budget.reserved_total():,.2f}")
     assert budget.reserved_total() == 5000
 
-    # And the step can now be approved normally
+    # And the step can now be approved normally - approve_step() requires
+    # the work to actually be done first (AWAITING_APPROVAL), the same
+    # precondition the real CLI/dashboard flow always satisfies via
+    # execute_step() before ever approving.
+    engine.complete_step(instance.instance_id, "spend", {})
     engine.approve_step(instance.instance_id, "spend", approved=True, approver_id="test_approver")
     assert budget.spent == 5000
 

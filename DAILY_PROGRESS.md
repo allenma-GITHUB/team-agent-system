@@ -1,3 +1,227 @@
+# Daily Progress Report - December 10, 2026
+
+## 🔎 CHECKPOINT 123: A REJECTED WORKFLOW STEP COULD BE "APPROVED" A SECOND TIME WITH NO REWORK, AND A LEGITIMATE REDO LEFT THE INSTANCE STUCK "PAUSED" FOREVER
+
+### Housekeeping: checkpoint 122's commit existed on `origin/main` but local `main` hadn't fast-forwarded to it
+
+Session started with local `HEAD` detached at `b428d93` ([CHECKPOINT-122]),
+one commit ahead of local `main` (`bee949f`). This is the same drift
+shape checkpoint 121's own session opened with (its commit had been
+pushed, but local `main` hadn't caught up) - fast-forwarded `main` to
+`b428d93` and pushed; `git fetch` confirmed `origin/main` already had
+the commit, so nothing was actually at risk of being lost, just locally
+mis-pointed. Re-ran checkpoint 122's own test
+(`tests/test_web_boolean_field_coercion.py`, twice back-to-back) before
+building on top of it - still green.
+
+### 🔎 Proven live before touching anything
+
+With checkpoint 122's boolean-coercion family closed and the disclosure-
+gap family (117-121) already confirmed closed, looked for a fresh defect
+in the same "fabricated confidence" spirit in `workflows.py`'s
+`approve_step()`/`complete_step()` - the two methods that decide whether
+a step counts as genuinely done, and the site of this project's own
+signature bug pattern more than any other (checkpoints 27/28/34 and
+`test_workflow_approval_gate_blocks_completion.py`'s whole existence).
+
+Found two bugs, tightly coupled, in a scenario none of the 20+ existing
+workflow tests exercised: **what happens after a step gets rejected.**
+
+**Bug A - a rejected step could be "approved" again with the work never
+redone.** `approve_step()` checked the approver's identity and role but
+never checked the step's own current status. Confirmed live: reject
+`bug_fix`'s `verify` step (`StepStatus.REJECTED`, its $500 reservation
+released back to engineering's budget via `cancel_reservation()`), then
+call `approve_step(..., approved=True)` a second time with zero rework in
+between -
+
+```
+reject   -> True, 'Step verify rejected by tech_lead'
+re-approve (no redo) -> True, 'Step verify approved by tech_lead'
+verify status now: approved
+verify result (same as the rejected one, never redone):
+    {'status': 'completed', 'summary': 'Verification: Verify fix works', ...}
+engineering spent: $0.00  (the $500 was never actually recharged -
+    confirm_reservation() on a reference cancel_reservation() had already
+    popped is a silent no-op, so the step's real cost evaporated too)
+```
+
+A clean "approved by tech_lead" response, for a step whose rejected
+output was reused verbatim and whose approval-gated cost was never
+actually billed. Same shape as checkpoints 27/28 (steps/budgets recorded
+done when nothing was done), via a third entry point: `approve_step()`
+itself, rather than `complete_step()`/`execute_step()`.
+
+**Bug B - even a *legitimate* redo-then-reapprove left the instance
+stuck reporting "paused" forever.** `approve_step()`'s rejection branch
+sets `instance.status = WorkflowStatus.PAUSED`, but nothing ever reset it
+back - `complete_step()` already resets `ESCALATED` to `IN_PROGRESS` on
+any real step completion (per its own existing comment, closing the
+identical gap for that path), but had never been extended to `PAUSED`.
+Confirmed live: reject `verify`, redo its work for real
+(`execute_step()` - the only recovery path, since `retry_blocked_step()`
+only handles a budget-`BLOCKED` step, not a rejected one), re-approve it,
+then drive `deploy` to completion too - every single step genuinely
+`COMPLETED`/`APPROVED`, and the instance still reported `status: "paused"`
+forever, because `get_next_step()` refuses to run for a non-`IN_PROGRESS`
+instance (its own first line) and `check_complete()` is gated on
+`IN_PROGRESS` too - the exact same "same bug, different entry point"
+shape `complete_step()`'s own comment already named for the `ESCALATED`
+path, just never closed for this one.
+
+### 🔧 Fix
+
+**`workflows.py`**:
+- `approve_step()`: added a guard requiring
+  `instance.step_status[step_id] == StepStatus.AWAITING_APPROVAL` before
+  recording any decision, returning `(False, reason naming the current
+  status)` otherwise. `AWAITING_APPROVAL` is the one state that means
+  "real work just finished, a decision is pending" -
+  `test_workflow_approval_gate_blocks_completion.py`'s own docstring
+  already documents it as the required precondition
+  ("Only approve_step() can move an AWAITING_APPROVAL step to APPROVED
+  (or REJECTED)"); this just makes the method enforce what was already
+  documented. A rejected step must go through `execute_step()` again
+  (which is **not** a no-op on `REJECTED` - only
+  `COMPLETED`/`APPROVED`/`AWAITING_APPROVAL` short-circuit it) before a
+  new decision can be recorded on it. This also blocks re-deciding an
+  already-`APPROVED` step for free, the same gap in the opposite
+  direction.
+- `complete_step()`: extended the existing
+  `if instance.status == ESCALATED: instance.status = IN_PROGRESS` reset
+  to also cover `PAUSED`, with the reasoning spelled out at the site
+  (mirrors the `ESCALATED` fix exactly - any step completing for real,
+  on either stuck path, is proof the instance isn't stuck any more).
+
+### Behavior change: yes, named here per CLAUDE.md
+
+Before this fix, `approve_step()` (and so `main_v2.py`'s `workflow
+approve` and `/api/workflow/approve`) would record a decision on *any*
+step that merely `requires_approval=True`, regardless of whether its work
+had ever been done, redone, or already decided - a caller could approve
+or reject the same step repeatedly, and an approval after a rejection
+reused the stale, rejected result and silently skipped the real budget
+charge. After this fix, a decision can only be recorded while the step is
+`AWAITING_APPROVAL`; any other call now returns `(False, "... is '<status>',
+not awaiting approval ...")` (surfaced as the existing 400 error shape at
+both the CLI and `/api/workflow/approve`, which already turns a `False`
+result from `main_v2.workflow_approve()` into a printed reason). The only
+callers in this repo (`main_v2.py`'s CLI, `static/dashboard.html` via
+`web_server.py`) only ever call this once per genuine `AWAITING_APPROVAL`
+state and are unaffected. Separately, a workflow that resumes after a
+rejection (redo + re-approve) now correctly returns to `IN_PROGRESS` and
+can reach `COMPLETED` - previously it could not, regardless of this
+other fix.
+
+### 🧪 Validation
+
+New `tests/test_workflow_rejected_step_requires_redo.py`, 5 tests, run
+twice back-to-back: (1) the headline case - re-approving a rejected step
+without redo is refused, status/result/budget all unchanged; (2) the same
+guard blocks a second *rejection* on an already-rejected step; (3) an
+already-`APPROVED` step can't be re-decided either without new work; (4)
+reject -> redo -> re-approve reaches `COMPLETED` through the **normal**
+`get_next_step()` path (not a direct-call bypass), proving `PAUSED` no
+longer sticks; (5) sanity - the ordinary first-time approval flow is
+unaffected. Confirmed the headline test catches the regression: `git
+stash`'d `workflows.py` and re-ran - failed immediately
+(`re-approve without redo -> ok=True`, the live repro above), `git stash
+pop` restored the fix.
+
+Five pre-existing test files called `approve_step()` directly on a step
+that was only `IN_PROGRESS` (synthetic test templates that never called
+`complete_step()`/`execute_step()` before approving) -
+`test_workflow_approval_role.py`, `test_workflow_budget.py`,
+`test_workflow_idempotent_advance.py`, `test_workflow_persistence.py`,
+`test_workflow_retry.py`. Each now calls `complete_step()` (or, for the
+helper in `test_workflow_approval_role.py`, gets it folded into the
+shared fixture) before approving, matching the precondition the real
+CLI/dashboard flow has always satisfied via `execute_step()` - the
+assertions these tests actually exist to pin (approver identity/role
+enforcement, budget reserve/commit/release, idempotent `get_next_step()`,
+cross-process persistence, blocked-step retry) are unchanged.
+
+`python3 -m py_compile` clean on `workflows.py` and every touched/new
+test file. `import main_v2, agent_decisions, agent_state,
+task_executor_v2, workflows, web_server, budgets, departments,
+performance, core, strategy, tools, llm_provider, visualization` clean.
+Full `tests/test_*.py` suite (106 files including the new one) run twice
+back-to-back from a clean `data/` state - all green both times. Restored
+`data/agent_states.json`/`data/performance_metrics.json` and removed the
+generated `data/budgets.json`/`data/workflows.json`/`data/test_*.json`
+afterward, per CLAUDE.md.
+
+### 🔬 Research (Slice 2: MCP spec changes)
+
+Per checkpoint 122's rotation (verified against the full six-slice date
+table, not just the forward pointer), slice 2 was least-recently-checked
+(2026-12-04). Re-checked: still nothing newer than the 2026-07-28
+specification revision; next two targeted for 2027-03-30/09-28. One
+narrow new item (a 2026-11-09 draft-only CIMD reference bump, -00 to -03)
+doesn't change anything released. **No code or dependency change.**
+Standing answer unchanged: an MCP server front-end for this system
+remains cheap, high-value, not-yet-built, and still nobody's asked for
+it. Full detail and sources in `RESEARCH_LOG.md`'s 2026-12-10 entry;
+rotation pointer now slice 3.
+
+### 📝 Next Steps
+
+- **Closed this session**: `workflows.py`'s `approve_step()` now refuses
+  to record a decision on any step that isn't genuinely
+  `AWAITING_APPROVAL` (closing the free-re-approval-after-rejection gap),
+  and `complete_step()` now resets a `PAUSED` instance back to
+  `IN_PROGRESS` on real progress, the same way it already did for
+  `ESCALATED` - a rejected step's redo-then-reapprove cycle now reaches
+  `COMPLETED` through the normal path instead of sticking forever.
+- A related question this session did **not** chase, left for the owner
+  per CLAUDE.md's "leave policy questions to the owner": there is still
+  no CLI/dashboard affordance that specifically labels a step "rejected -
+  redo its work to resubmit" versus just letting a human re-run `workflow
+  complete <id> <step>` and notice `AWAITING_APPROVAL` reappear. The
+  mechanism is now correct end-to-end; whether it deserves its own UX
+  (a `workflow redo` verb, say) is a product decision, not a bug.
+- Next session's research slice should be slice 3 (agent frameworks -
+  org/budget/capacity modeling, last checked 2026-12-05), per the
+  verified rotation above.
+- All standing policy-question items from checkpoints 42-122's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `OrganizationDecisionMaker`,
+  `departments.py`'s `create_department()`/`list_departments()`, the
+  weekly-hours accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()`/`get_monthly_budget()` hardcoded-fallback-for-
+  unknown-department note, the negation-handling residual limits,
+  `strategy.py`'s `apply_reallocations()` lock-bypass (still no live
+  concurrent caller), checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question, and the
+  `llm_provider.py` mock-provider's never-filters-`list_tasks`-by-
+  `status` design question - unchanged, still open. The skill_level gate
+  remains the most actionable owner decision pending.
+
+### Files Modified
+- `workflows.py` - `approve_step()`'s new `AWAITING_APPROVAL` guard;
+  `complete_step()`'s `PAUSED`-reset extension.
+- `tests/test_workflow_rejected_step_requires_redo.py` - new, 5 tests.
+- `tests/test_workflow_approval_role.py`,
+  `tests/test_workflow_budget.py`,
+  `tests/test_workflow_idempotent_advance.py`,
+  `tests/test_workflow_persistence.py`,
+  `tests/test_workflow_retry.py` - updated to call `complete_step()`
+  before `approve_step()`, matching the now-enforced precondition.
+- `RESEARCH_LOG.md` - Slice 2 re-check entry.
+- `DAILY_PROGRESS.md` - this entry.
+
+---
+
 # Daily Progress Report - December 9, 2026
 
 ## 🔎 CHECKPOINT 122: `/api/workflow/approve`'S `approved` FIELD TURNED A REJECTION SENT AS THE STRING `"false"` INTO A SILENT APPROVAL

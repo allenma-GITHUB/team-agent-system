@@ -410,7 +410,19 @@ class WorkflowEngine:
             # step completing for real is proof the instance isn't stuck any
             # more, on either escalation path - same reasoning as the error-clear
             # just above, extended to the status it was paired with.
-            if instance.status == WorkflowStatus.ESCALATED:
+            #
+            # PAUSED (approve_step()'s rejection branch) is the third such
+            # path, and had the identical gap: nothing ever reset it either.
+            # Confirmed live before this fix: reject a step (status ->
+            # PAUSED), redo its work via this same method (the step goes
+            # back to AWAITING_APPROVAL, exactly as approve_step()'s own
+            # guard now requires before it can be re-decided), then approve
+            # and complete every remaining step normally - the instance
+            # still reported "paused" forever, even once every single step
+            # was genuinely COMPLETED/APPROVED, because get_next_step()
+            # refuses to run for a non-IN_PROGRESS instance (its own first
+            # line) and check_complete() is gated on IN_PROGRESS too.
+            if instance.status in (WorkflowStatus.ESCALATED, WorkflowStatus.PAUSED):
                 instance.status = WorkflowStatus.IN_PROGRESS
             self.save()
             # This step might be the last one the workflow needed - check_complete()
@@ -564,6 +576,24 @@ class WorkflowEngine:
         get_next_step()) via a bare approve_step() call, and a step gated
         behind approval_role="design_lead" was approved by a call that
         offered no identity whatsoever.
+
+        A third guard closes a variant of that same pattern this method
+        still had after the two above: nothing required the step to
+        actually be AWAITING_APPROVAL - freshly completed work with a
+        decision still pending - before recording a decision on it.
+        Confirmed live before this fix: reject a step (REJECTED, its
+        budget hold released), then call this a second time with
+        approved=True and no rework in between - it flipped straight to
+        APPROVED, re-using the same rejected result
+        (instance.step_results[step_id] untouched since the rejection) and
+        confirming $0 of the step's estimated_cost (confirm_reservation()
+        on a reference cancel_reservation() had already popped is a
+        silent no-op), reported as a clean "Step ... approved by ...".
+        The same gap let an already-APPROVED step be "approved" or
+        "rejected" again for free. Now a step must be redone (any
+        execute_step()/complete_step() call puts it back in
+        AWAITING_APPROVAL - see execute_step()'s own idempotency comment)
+        before a new decision can be recorded on it.
         """
         with self._lock:
             instance = self.instances.get(instance_id)
@@ -574,6 +604,14 @@ class WorkflowEngine:
             step = template.get_step_by_id(step_id) if template else None
             if not step or not step.requires_approval:
                 return False, f"Step '{step_id}' does not require approval"
+
+            current_status = instance.step_status.get(step_id)
+            if current_status != StepStatus.AWAITING_APPROVAL:
+                status_desc = current_status.value if current_status else "unknown"
+                return False, (
+                    f"Step '{step.name}' is '{status_desc}', not awaiting approval - "
+                    "its work must be (re)done before a decision can be recorded on it again"
+                )
 
             if not approver_id:
                 return False, f"Step '{step.name}' requires approval; no approver given"
