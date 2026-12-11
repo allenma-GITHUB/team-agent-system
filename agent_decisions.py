@@ -323,7 +323,23 @@ class OrganizationDecisionMaker:
             return True
 
         # Check budget
-        estimated_cost = decision.recommended_deadline * 100 if decision.recommended_deadline else 500  # mock cost
+        #
+        # `if decision.recommended_deadline` would treat a legitimately
+        # 0-hour decision (decide() sets recommended_deadline=context.
+        # estimated_hours verbatim for every "execute" DecisionResult) as
+        # falsy and fall back to the $500 mock cost instead of the real
+        # $0 - the same truthy-zero bug budgets.BudgetManager's own
+        # approve_decision() (its sibling bridge for this exact dataclass)
+        # was already fixed to avoid, just never closed here. Confirmed
+        # live: a zero-hour decision gated by approval_level alone (not
+        # size) was rejected against a $10 budget_available because this
+        # read it as "no estimate given" and billed $500. Only a real
+        # absence (None, as every delegate/escalate DecisionResult leaves
+        # it) should fall back to the mock cost.
+        estimated_cost = (
+            decision.recommended_deadline * 100
+            if decision.recommended_deadline is not None else 500
+        )
         if estimated_cost > budget_available:
             return False
 

@@ -18,6 +18,58 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-11 — Slice 3 re-check: agent frameworks — org/budget/capacity modeling (NOTHING CHANGED)
+
+Checkpoint 123's Next Steps named slice 3 as next in rotation, and the
+full six-slice date table confirms it's genuinely the oldest: 3 (12-05)
+< 5 (12-06) < 1 (12-07) < 6 (12-08) < 4 (12-09) < 2 (12-10).
+
+Standing question, unchanged from every prior check of this slice: has
+anything appeared that actually models an org (departments, budgets,
+capacity) as first-class data the way this project's
+`departments.py`/`budgets.py` do, rather than generic orchestration?
+
+**Finding: nothing new, both of 12-05's two candidates re-checked and
+unchanged.**
+
+- **SynthOrg** (`github.com/Aureliolo/synthorg`) - fetched the repo page
+  directly rather than trusting a search summary. Still archived
+  (archived by the owner 2026-09-03, read-only), still BUSL-1.1 (not
+  Apache 2.0 until a future Change Date), still 11 stars, its README
+  still says pre-alpha and not yet fully working. A stray
+  `*.synthorg-pr-preview.pages.dev` Cloudflare Pages preview turned up in
+  the search results and looked like fresh activity at first glance, but
+  it's a dated PR-preview artifact from before the archival, not evidence
+  the project reopened - the repo page itself is unambiguous. All three
+  of 12-05's disqualifiers (license, dead, unfinished) still hold.
+- **OfficeTown** (arXiv 2610.23194) - `arxiv.org` is still unreachable
+  from this session's network, so this stays unverified exactly as
+  12-05 left it, not re-promoted to "checked."
+
+**One new candidate surfaced this pass, checked and ruled out as a
+different kind of tool:** **OrgForge** (arXiv 2603.14997,
+`github.com/aeriesec/orgforge`, MIT per the paper and its Hugging Face
+dataset card, though the dataset card itself flags that the simulation
+engine behind it is independently licensed - worth re-confirming the
+code's own LICENSE file before relying on "MIT" if this is ever
+revisited). It simulates an organization to generate synthetic
+corporate *documents* (Slack threads, Jira tickets, Confluence pages,
+Git PRs, emails) for dataset/training purposes, driven by a
+deterministic event bus - not a department/budget/capacity decision
+engine an application would run against. Same conclusion as every
+generic-orchestration release this slice has turned up before: not a
+candidate, for a different reason than SynthOrg (purpose-built for
+dataset generation, not for being the resource-modeling layer under a
+live system).
+
+**No code change. No dependency change.** Slice 5 (observability, last
+checked 2026-12-06) is now the least-recently-checked slot for the next
+session.
+
+Sources: [SynthOrg (github.com/Aureliolo/synthorg)](https://github.com/Aureliolo/synthorg), [OrgForge paper (arxiv.org/abs/2603.14997)](https://arxiv.org/abs/2603.14997), [OrgForge dataset card](https://huggingface.co/datasets/aeriesec/orgforge/blob/main/README.md)
+
+---
+
 ## 2026-12-10 — Slice 2 re-check: MCP spec changes (NOTHING CHANGED)
 
 Checkpoint 122's Next Steps named slice 2 as next in rotation. Verified

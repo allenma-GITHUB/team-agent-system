@@ -1,4 +1,158 @@
-# Daily Progress Report - December 10, 2026
+# Daily Progress Report - December 11, 2026
+
+## 🔎 CHECKPOINT 124: `OrganizationDecisionMaker.approve_decision()` HAD THE SAME TRUTHY-ZERO BUG CHECKPOINT 100 ALREADY FIXED IN ITS SIBLING, JUST NEVER CLOSED HERE
+
+### Proven live before touching anything
+
+With the workflow-approval family (122/123) closed and the disclosure-gap
+family (117-121) already confirmed closed, looked for a fresh "same bug,
+different entry point" instance of this project's other recurring shape -
+a real `0.0` treated as "absent" by a bare truthy check - starting from
+`DecisionResult.recommended_deadline`, the exact field checkpoint 100
+already fixed one consumer of (`budgets.BudgetManager.approve_decision()`).
+`agent_decisions.py` has a second, independent consumer of the same field:
+`OrganizationDecisionMaker.approve_decision()` (the CEO-level approval
+bridge for `DecisionResult`), computing:
+
+```python
+estimated_cost = decision.recommended_deadline * 100 if decision.recommended_deadline else 500  # mock cost
+```
+
+Checkpoint 100's own fix to the sibling method in `budgets.py` replaced
+exactly this shape (`... if x else default`) with an explicit `is not
+None` check, for exactly this field, with a comment explaining why - but
+that fix was never carried over to this second call site, which `grep`
+for `recommended_deadline` confirms has stood unchanged since this class
+was first written.
+
+Confirmed live:
+
+```
+recommended_deadline = 0.0
+budget_available = 10.0
+approved = False  (real cost should be $0.00, well under $10 budget)
+```
+
+A `DecisionResult` built exactly the way `AgentDecisionEngine.decide()`
+builds every real "execute" result - `recommended_deadline` set verbatim
+from `context.estimated_hours`, which is legitimately `0.0` for a
+trivial task, not a placeholder - requiring approval only because its
+`required_approval_level` exceeds the agent's `skill_level` (not because
+of size or complexity), was rejected against a $10 budget nowhere near
+enough for the fabricated $500 mock cost the falsy check substituted,
+but far more than the real $0 the task should have been priced at.
+
+### 🔧 Fix
+
+**`agent_decisions.py`**: `OrganizationDecisionMaker.approve_decision()`
+now reads `decision.recommended_deadline is not None` instead of the
+bare truthy check, mirroring `budgets.BudgetManager.approve_decision()`'s
+own fix (checkpoint 100) byte-for-byte in intent: only a genuinely-absent
+estimate (`None` - every `delegate`/`escalate` `DecisionResult` the
+engine returns leaves the field at its dataclass default) falls back to
+the $500 mock cost; a real `0.0` now prices at the real $0.
+
+### Honest scope note: this class has no production caller today
+
+`grep -rln "OrganizationDecisionMaker"` outside tests turns up only
+`agent_decisions.py` itself - `task_executor_v2.py`'s real budget check
+goes through `budgets.BudgetManager.approve_decision()`, not this class.
+This has been a standing "Next Steps" item since checkpoint 42 (whether
+to wire this bridge into the real CEO-escalation path or retire it is a
+policy question, left to the owner, unchanged by this session). Fixing
+the bug here doesn't change any live behavior today - but the bug was
+real, demonstrable, and in the exact signature-bug family this project
+tracks; leaving it sitting under a class the backlog keeps flagging as
+"maybe wire this up" would just mean rediscovering the same fabricated-
+cost mistake whenever that policy question is finally resolved. The new
+test (`tests/test_org_decision_zero_hour_approval.py`) exercises the
+class directly, the same way `tests/test_agent_decisions.py`'s existing
+demo already does, so the bridge is validated on its own terms regardless
+of whether anything calls it yet.
+
+### Behavior change: no production path affected, per the scope note above
+
+No ordinary task's behavior changes - the fixed method has zero real
+callers today, confirmed by the same grep.
+
+### 🧪 Validated
+
+- `python3 -m py_compile agent_decisions.py tests/test_org_decision_zero_hour_approval.py`
+  - clean.
+- New test file run twice back-to-back - idempotent, all three cases
+  pass both times (0-hour decision clears a $10 budget; a `None`
+  estimate still falls back to the $500 mock and is refused at $10/
+  approved at $500; a normal 2.0h estimate prices and gates at exactly
+  $200 either side of that line).
+- Full suite: `for f in tests/test_*.py; do python3 "$f"; done` - 107/107
+  pass, including the pre-existing `tests/test_budgets.py`/
+  `tests/test_budget_zero_hour_approval.py` (the sibling fix's own tests,
+  unaffected) and `tests/test_agent_decisions.py` (this class's existing
+  demo, still prints and completes normally).
+- Restored `data/agent_states.json`/`data/performance_metrics.json` and
+  removed the generated `data/budgets.json`/`data/workflows.json`/
+  `data/test_*.json` afterward, per CLAUDE.md.
+
+### 🔬 Research (Slice 3 re-check: agent frameworks — org/budget/capacity modeling)
+
+Per checkpoint 123's rotation (verified against the full six-slice date
+table), slice 3 was least-recently-checked (2026-12-05). Re-checked both
+of that entry's candidates directly rather than trusting search
+summaries: **SynthOrg** is still archived, still BUSL-1.1, still
+pre-alpha, still 11 stars - unchanged. **OfficeTown** stays unverified
+(`arxiv.org` still unreachable from this session's network). One new
+candidate, **OrgForge**, turned up and was ruled out as a different kind
+of tool (synthetic corporate-document/dataset generation, not an
+org/budget/capacity decision engine). **No code or dependency change.**
+Full detail and sources in `RESEARCH_LOG.md`'s 2026-12-11 entry; rotation
+pointer now slice 5 (observability, last checked 2026-12-06).
+
+### 📝 Next Steps
+
+- **Closed this session**: `agent_decisions.py`'s
+  `OrganizationDecisionMaker.approve_decision()` now treats a real
+  `0.0`-hour `recommended_deadline` the same way its sibling in
+  `budgets.py` has since checkpoint 100 - priced at the real cost, not
+  the $500 mock fallback reserved for a genuinely-absent estimate.
+- **Unchanged, still open** (per the scope note above): whether
+  `OrganizationDecisionMaker` should be wired into a real CEO-level
+  escalation path, or removed as dead code, is a product decision for
+  the owner - not resolved by fixing the bug inside it.
+- Next session's research slice should be slice 5 (observability, last
+  checked 2026-12-06), per the verified rotation above.
+- All standing policy-question items from checkpoints 42-123's Next
+  Steps (token-cost rate, placeholder department heads,
+  `must_approve_over_100k`, `agent_decisions.py:57`'s task-id mismatch,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `departments.py`'s
+  `create_department()`/`list_departments()`, the weekly-hours
+  accumulator, `main_v2.run_agent()`'s injection point,
+  `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()`/`get_monthly_budget()` hardcoded-fallback-for-
+  unknown-department note, the negation-handling residual limits,
+  `strategy.py`'s `apply_reallocations()` lock-bypass (still no live
+  concurrent caller), checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question, the `llm_provider.py`
+  mock-provider's never-filters-`list_tasks`-by-`status` design question,
+  and whether `OrganizationDecisionMaker` (above) should be wired up or
+  retired - unchanged, still open. The skill_level gate remains the most
+  actionable owner decision pending.
+
+### Files Modified
+- `agent_decisions.py` - `OrganizationDecisionMaker.approve_decision()`'s
+  truthy-zero fix.
+- `tests/test_org_decision_zero_hour_approval.py` - new, 3 tests.
+- `RESEARCH_LOG.md` - Slice 3 re-check entry.
+- `DAILY_PROGRESS.md` - this entry.
+
+---
 
 ## 🔎 CHECKPOINT 123: A REJECTED WORKFLOW STEP COULD BE "APPROVED" A SECOND TIME WITH NO REWORK, AND A LEGITIMATE REDO LEFT THE INSTANCE STUCK "PAUSED" FOREVER
 
