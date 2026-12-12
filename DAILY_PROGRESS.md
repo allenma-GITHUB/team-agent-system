@@ -1,3 +1,145 @@
+# Daily Progress Report - December 12, 2026
+
+## 🔎 CHECKPOINT 125: `submit_task()`'S `department` OVERRIDE HAD THE WRITE-SIDE VERSION OF THE FABRICATED-CONFIDENCE BUG CHECKPOINTS 117-121 CLOSED ON THE READ SIDE
+
+### Proven live before touching anything
+
+Checkpoints 117-121 closed this project's "fabricated-confidence"
+disclosure gap - a typo'd or hallucinated filter value coming back with
+the identical shape as a real value that has nothing to show - across
+five *read* call sites: `get_department_capacity()` (tools.py),
+`list_tasks()` (agent tool + CLI, both layers), and
+`budget_history()`/`budget_expenses()` (CLI + the web API one layer
+further out). Looking for the next instance of this family, the one
+call site that is not a read at all stood out: `main_v2.submit_task()`'s
+`department` parameter, wired to the CLI's `--dept` flag and the web
+API's POST `/api/submit` `department` field, goes straight into a new
+task record with no validation - unlike the `department=None` default
+path, which always routes through `DepartmentManager.route_task()` and
+therefore can only ever produce a real department name.
+
+Confirmed live, in an isolated temp directory:
+
+```
+submit_task("Fix the thing", department="mktng_ops", estimated_hours=2.0)
+-> "✓ Task 0001 submitted to MKTNG_OPS (est. 2.0h)"   (nothing else printed)
+
+DepartmentManager.get_staff_count("mktng_ops")    -> 5       (flat fallback)
+DepartmentManager.get_monthly_budget("mktng_ops") -> 10000   (flat fallback)
+```
+
+A hallucinated department name is silently accepted and confidently
+echoed back in upper case. Worse than the read-side instances of this
+bug: once that task is processed, `TaskExecutor`'s
+`ensure_allocated(department, get_monthly_budget(department))` commits a
+real $10,000/month budget record to `data/budgets.json` for a department
+that was never configured - this isn't an ambiguous report, it's
+persisted financial/staffing state manufactured from a typo, with
+nothing anywhere in the chain saying so.
+
+### 🔧 Fix
+
+**`main_v2.py`**: `submit_task()` now checks `department not in
+DepartmentManager.get_departments()` - the same canonical list every
+prior fix in this family already uses - whenever a department was
+*explicitly* supplied (gated on `if department`, so the `None`
+auto-routed path, which cannot produce an unrecognized name, is
+untouched). When the name isn't recognized, it prints a
+`Note: '<department>' is not a recognized department name - expected
+one of ...` line before the submission confirmation, naming that the
+fallback budget/staff numbers aren't real configuration. The task is
+still accepted, not rejected - `create_department()` exists precisely to
+add legitimate new departments, so refusing outright would break that
+path - but the fabrication is no longer silent.
+
+Because the web API's `/api/submit` handler calls straight into
+`submit_task()` and returns whatever it printed as the `log` field
+(`_run_capturing_stdout()`, `web_server.py`), this one call site fixes
+both surfaces, the same way `submit_task()` already does for every other
+behavior it owns. No changes needed in `web_server.py` itself.
+
+### Behavior change: a new task under an unrecognized department now prints an extra line; nothing about what gets submitted or stored changes
+
+The task record, its fallback budget ($10,000/mo) and staff count (5)
+are byte-for-byte what they always were - `departments.py` wasn't
+touched. The only change is the `Note:` line (CLI stdout, and therefore
+also the web API's `log` field) appearing before the confirmation
+whenever `--dept`/`department` names something `get_departments()`
+doesn't recognize. A real department - including one just added via
+`create_department()`, which writes straight to `config.json` and so is
+immediately visible to `get_departments()`'s own fresh read - submits
+exactly as before, with no note.
+
+### 🧪 Validated
+
+- `python3 -m py_compile main_v2.py tests/test_submit_unknown_department_note.py`
+  - clean.
+- New test file (`tests/test_submit_unknown_department_note.py`) run
+  twice back-to-back - idempotent, all five cases pass both times: CLI
+  `--dept <bad>` gets the note (and is still accepted); CLI
+  `--dept <real department>` (all seven) gets no note; CLI with no
+  `--dept` at all is unaffected; a direct `submit_task()` call confirms
+  the fallback numbers themselves are unchanged; and the web API's
+  POST `/api/submit` surfaces the identical note in its `log` field for
+  a bad department and none for a real one.
+- Full suite: `for f in tests/test_*.py; do python3 "$f"; done` -
+  108/108 pass (107 pre-existing + the new file), including
+  `tests/test_cli_budget_unknown_department_note.py`/
+  `tests/test_web_budget_unknown_department_note.py` (this family's
+  prior fixes, unaffected) and `tests/test_web_server.py` (the shared
+  `/api/submit` route, still passing).
+- Restored `data/agent_states.json`/`data/performance_metrics.json` and
+  removed the generated `data/budgets.json`/`data/workflows.json`
+  afterward, per CLAUDE.md.
+
+### 🔬 Research (Slice 5 re-check: observability - OTel GenAI semconv stability)
+
+Per checkpoint 124's rotation, slice 5 (last checked 2026-12-06) was
+due. Re-checked whether OTel's GenAI semantic conventions have reached
+Stable since the 2026-09-11 baseline sweep: **they have not** - still
+Development status, no 1.0 tag on the now-separate
+`semantic-conventions-genai` repo. **No code or dependency change.**
+Full detail and sources in `RESEARCH_LOG.md`'s 2026-12-12 entry.
+
+### 📝 Next Steps
+
+- **Closed this session**: `main_v2.py`'s `submit_task()` now discloses
+  when an explicitly-supplied `--dept`/API `department` isn't a real
+  department name, mirroring checkpoints 117-121's read-side fix for the
+  write path that actually creates persisted budget/staffing state.
+- Next session's research slice should be slice 6 per the rotation -
+  re-derive which slice that is against the full six-slice table before
+  relying on this note; it wasn't re-confirmed this session.
+- All standing policy-question items from checkpoints 42-124's Next
+  Steps remain open and unchanged by this session: token-cost rate,
+  placeholder department heads, `must_approve_over_100k`,
+  `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, the weekly-hours accumulator being
+  a live projection rather than a calendar-aware one (by design, see
+  `active_hours`'s own field comment), `main_v2.run_agent()`'s injection
+  point, `rollover_forfeiture_threshold`'s hardcoded default, the three
+  workflow templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"`
+  branch, `web_server.py`'s `_task_summary()` list/detail split
+  (intentional, unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, the negation-handling residual limits,
+  `strategy.py`'s `apply_reallocations()` lock-bypass (still no live
+  concurrent caller), checkpoint 109's resurfaced `can_execute()`
+  `skill_level < 4` skill-gap-bypass policy question, the
+  `llm_provider.py` mock-provider's never-filters-`list_tasks`-by-
+  `status` design question, and whether `OrganizationDecisionMaker`
+  should be wired up or retired - unchanged, still open. The
+  skill_level gate remains the most actionable owner decision pending.
+
+### Files Modified
+- `main_v2.py` - `submit_task()`'s unrecognized-department disclosure.
+- `tests/test_submit_unknown_department_note.py` - new regression test
+  (CLI + direct call + web API).
+- `RESEARCH_LOG.md` - 2026-12-12 slice 5 re-check entry.
+
 # Daily Progress Report - December 11, 2026
 
 ## 🔎 CHECKPOINT 124: `OrganizationDecisionMaker.approve_decision()` HAD THE SAME TRUTHY-ZERO BUG CHECKPOINT 100 ALREADY FIXED IN ITS SIBLING, JUST NEVER CLOSED HERE

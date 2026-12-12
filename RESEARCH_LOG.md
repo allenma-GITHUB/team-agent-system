@@ -259,6 +259,35 @@ from this environment (`developers.openai.com` — `ENOTFOUND`).
 
 ---
 
+## 2026-12-12 — Slice 5 re-check: OTel GenAI semconv stability (NO CHANGE)
+
+Per checkpoint 124's rotation, slice 5 (observability, last checked
+2026-12-06) was due. Re-checked the one open watch item from that
+baseline sweep and the 2026-12-06 entry below: whether OTel's GenAI
+semantic conventions have reached Stable since. **They have not** -
+still Development status as of the most recent sources (a Dash0 guide
+updated 2026-09-14 states the only Stable attributes on a GenAI span are
+`error.type`/`server.port`/`server.address`, inherited from core
+conventions, not anything GenAI-specific; the official
+`semantic-conventions-genai` repo, moved out of the main repo at v1.42.0
+on 2026-06-12, still carries no 1.0 tag). One source notes a stability
+*split by area* - chat/embeddings conventions are described as more
+mature than agent/tool-orchestration ones - but that's a gradient within
+Development, not a release. The standing conclusion from the 2026-09-11
+baseline is unchanged: emit raw OTLP from stdlib `urllib` using `gen_ai.*`
+names rather than depend on a convention still this unsettled - if it
+churns, the fix is renaming string constants, not vendoring a spec
+version. Did not re-check the Langfuse/ClickHouse sink question itself
+(see 2026-12-06 below) - no new signal surfaced for it this pass, and it
+didn't need re-verifying this soon after that entry. **No code or
+dependency change.** Rotation pointer now slice 6 (whatever that slice
+covers per the full six-slice table - not re-derived this session;
+confirm against the table in a future entry rather than guessing).
+
+Sources: [DEV Community: OpenTelemetry's GenAI semantic conventions are not stable yet](https://dev.to/azena-ai/opentelemetrys-genai-semantic-conventions-are-not-stable-yet-heres-what-actually-shipped-in-2026-3mke), [Dash0: OpenTelemetry GenAI semantic conventions explained (updated 2026-09-14)](https://www.dash0.com/knowledge/opentelemetry-genai-semantic-conventions-explained), [open-telemetry/semantic-conventions-genai](https://github.com/open-telemetry/semantic-conventions-genai).
+
+---
+
 ## 2026-12-06 — Slice 5 re-check: observability platform choice (ACQUISITION FOUND, VERDICT UNCHANGED)
 
 Checkpoint 118's Next Steps named slice 4 (durable execution) as the

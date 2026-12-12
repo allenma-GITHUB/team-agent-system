@@ -66,7 +66,31 @@ def submit_task(description: str, department=None, estimated_hours: float = None
     tasks = json.loads(TASKS_FILE.read_text())
     task_id = str(len(tasks) + 1).zfill(4)
 
-    if not department:
+    if department:
+        # An explicit --dept/API department bypasses route_task() (which
+        # only ever returns a name out of DepartmentManager.get_departments())
+        # and goes straight into the task record unchecked. Confirmed live:
+        # submit_task(description, department="mktng_ops") printed "✓ Task
+        # 0001 submitted to MKTNG_OPS" with no hint anything was wrong, and
+        # every downstream consumer of that string - ensure_allocated()'s
+        # get_monthly_budget() (real budget state, not a read-only report)
+        # and get_staff_count() - has its own typo'd-vs-real fallback shape
+        # (checkpoint 117's "fabricated-confidence" family) with nothing to
+        # disclose it against, so a mistyped name silently gets a real
+        # $10,000/month budget and a 5-head staff count fabricated for a
+        # department that does not exist, rather than an error or a note.
+        # Still accepted - create_department() means an unrecognized name
+        # can be legitimate - but no longer silent about it.
+        if department not in DepartmentManager.get_departments():
+            print(
+                f"Note: '{department}' is not a recognized department name - "
+                f"expected one of {', '.join(DepartmentManager.get_departments())}. "
+                "If this isn't a new department created with create_department(), "
+                "it will still be accepted, but its budget and staff numbers "
+                "will be fallback defaults ($10,000/mo, 5 staff), not real "
+                "configuration."
+            )
+    else:
         department = DepartmentManager.route_task(description)
     if estimated_hours is None:
         estimated_hours = DepartmentManager.estimate_hours(description)
