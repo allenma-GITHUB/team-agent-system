@@ -18,6 +18,57 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-13 — Slice 6 re-check: security advisories touching `http.server` (FOUR NEW CVEs FOUND, NONE APPLICABLE)
+
+Checkpoint 125's Next Steps named slice 6 as due; the full six-slice date
+table confirms it - last fully checked 2026-12-08, oldest of all six
+(1 (12-07) < 6 (12-08) < 2 (12-10) < 3 (12-11) < 5 (12-12), slice 4 not
+re-checked since 2026-12-09).
+
+Searched "Python security advisory CPython CVE November 2026 stdlib http
+socketserver" and a follow-up for `http.server` specifically. **Four CVEs
+turned up since 2026-11-29's baseline that this log hasn't recorded
+before:**
+
+- **CVE-2026-116566** (python.org security-announce, 2026-10-29):
+  `socket.getaddrinfo()` accepts embedded null bytes in `host`/`port`,
+  which can redirect a connection to an unintended destination.
+- **CVE-2026-1502** (2026-04): `http.client`'s proxy `CONNECT` tunnel
+  didn't reject CR/LF bytes in headers, allowing header injection into
+  the tunnel request.
+- **CVE-2026-103995**: `http.client`'s response body/chunk-length parsing
+  mishandles non-hex or negative chunk-size values (per a SUSE advisory
+  aggregator; details to re-confirm directly against the CVE record if
+  this ever becomes relevant).
+- **CVE-2026-124249**: `http.cookiejar` can delete another domain's
+  cookies via a crafted expired `Set-Cookie` header (also via the SUSE
+  aggregator).
+
+**None apply to this codebase.** Grepped the entire non-test source tree
+for `http.client`, `cookiejar`, `getaddrinfo`, `import socket`, `import
+requests`, `import urllib` - the only hit is `llm_provider.py`'s `import
+requests` (wrapped in a try/except, since it's optional). Confirmed
+`requests`, `anthropic`, and `openai` are all **not installed** in this
+environment (`ModuleNotFoundError` on all three) - the same constraint
+every prior provider-related research entry in this log has already
+documented. `web_server.py` is exclusively an HTTP *server*
+(`http.server`/`socketserver`); it never makes an outbound request, so
+none of `http.client`'s parsing/tunnel CVEs or `http.cookiejar` have any
+reachable call site in this project's own code at all, installed or not.
+The only outbound HTTP path (`llm_provider.py`'s real-provider branches,
+reachable only with real API keys this environment doesn't have) goes
+through third-party SDKs that use their own HTTP stacks (`urllib3` for
+`requests`, `httpx` for the `anthropic`/`openai` SDKs) rather than this
+codebase's own code calling `socket.getaddrinfo()`/`http.client`/
+`http.cookiejar` directly - confirmed by the same grep.
+
+**No code or dependency change.** Rotation pointer now slice 1 (model/
+provider landscape, last checked 2026-12-07) per the full six-slice table
+above - re-derive against it rather than trusting this note alone, the
+same caution checkpoint 121's entry already flagged this rotation needs.
+
+---
+
 ## 2026-12-11 — Slice 3 re-check: agent frameworks — org/budget/capacity modeling (NOTHING CHANGED)
 
 Checkpoint 123's Next Steps named slice 3 as next in rotation, and the

@@ -267,7 +267,7 @@ def build_readonly_registry(budgets=None, capacity=None,
         if not budget:
             return {"department": department, "allocated": None,
                     "note": "No budget has been allocated for this department yet."}
-        return {
+        payload = {
             "department": department,
             "allocated": budget.allocated,
             "spent": budget.spent,
@@ -275,6 +275,32 @@ def build_readonly_registry(budgets=None, capacity=None,
             "available": budget.available(),
             "utilization_pct": round(budget.utilization_pct() * 100, 1),
         }
+        if budget.unrecognized_department:
+            # The `budget is None` branch above only catches a department
+            # that has NEVER had a task run against it. Once one has -
+            # main_v2.submit_task() accepts an unrecognized --dept/API
+            # department on purpose (create_department() means an
+            # unrecognized name can be legitimate) - task_executor_v2.py's
+            # ensure_allocated() call persists a real-looking $10,000/mo
+            # DepartmentBudget for that exact string, and every reading
+            # after that first task looked identical to a real department's:
+            # confirmed live, `get_department_budget("mktng_ops")` returned
+            # `ok=True` with a fully-populated, confident payload and no
+            # note at all. DepartmentBudget.unrecognized_department (set
+            # once, at that first ensure_allocated() call - see its own
+            # field comment) is the one signal that survives into this read,
+            # since the numbers themselves can't: a real department can
+            # legitimately also be allocated exactly $10,000.
+            payload["note"] = (
+                "This budget was auto-created with a flat $10,000/mo fallback "
+                "allocation because the department name wasn't recognized at "
+                "the time a task first ran against it - it may be a typo or a "
+                "hallucinated name rather than real configuration, unless it "
+                "was deliberately added with create_department(). Use "
+                "list_departments to see the real department names before "
+                "treating these numbers as real configured budget."
+            )
+        return payload
 
     def get_department_capacity(department: str) -> Dict[str, Any]:
         snapshot = capacity.snapshot(department)

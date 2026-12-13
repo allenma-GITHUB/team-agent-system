@@ -152,7 +152,24 @@ class DepartmentHeadAgent(BaseAgent):
 
         # Seed a department budget from config.json on first use; leaves an
         # already-tracked period's spend alone on subsequent runs.
-        self.budget_manager.ensure_allocated(department, DepartmentManager.get_monthly_budget(department))
+        #
+        # get_monthly_budget() falls back to a flat $10,000 default for any
+        # department DepartmentManager.get_departments() doesn't recognize -
+        # main_v2.submit_task() already discloses that fallback once, at
+        # submission time, for an explicit --dept/API department, but that
+        # disclosure is a print statement, not persisted state: this is the
+        # call that actually creates the real DepartmentBudget a typo'd or
+        # hallucinated name gets billed against from here on, and nothing
+        # downstream of it (get_department_budget - tools.py - most of
+        # all, since an agent calls it mid-reasoning) could previously tell
+        # that confident-looking $10,000 budget apart from a real one.
+        # Recorded here, the one place that already knows whether this name
+        # is real, rather than guessed back out of the budget's own numbers
+        # later (which can't be done - a real department can legitimately
+        # also be allocated exactly $10,000).
+        self.budget_manager.ensure_allocated(
+            department, DepartmentManager.get_monthly_budget(department),
+            unrecognized_department=department not in DepartmentManager.get_departments())
 
     def decide_on_task(self, task: str, estimated_hours: float = 1.0,
                        task_id: Optional[str] = None) -> Dict[str, Any]:

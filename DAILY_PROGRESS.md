@@ -1,3 +1,252 @@
+# Daily Progress Report - December 13, 2026
+
+## 🔎 CHECKPOINT 126: `get_department_budget()` STILL FABRICATED CONFIDENCE AFTER A TASK ACTUALLY RAN - CHECKPOINT 125 ONLY DISCLOSED IT ONCE, AT SUBMISSION, NEVER IN THE PERSISTED STATE A LATER TOOL CALL READS
+
+### Housekeeping: local `main` had drifted from `origin/main` again, nothing lost
+
+Session started with local `HEAD` detached one commit ahead of local `main`
+(`952819b`, checkpoint 125's own commit) - the same "prior session's work
+never fast-forwarded onto `main`" shape checkpoints 119/121 already found
+and fixed. Checked before acting: `git merge-base --is-ancestor` confirmed
+`952819b` was a clean fast-forward of local `main`, and `git fetch origin`
+showed `origin/main` was **already** at `952819b` - unlike checkpoint 119's
+case, nothing was actually unpushed; only the local `main` branch pointer
+was stale. Fast-forwarded local `main` to match, confirmed `git push`
+reported "Everything up-to-date", and ran the full 108-file suite before
+starting new work - all green. No data loss, nothing to re-push.
+
+### 🔎 Proven live before touching anything
+
+Checkpoint 125 (`main_v2.submit_task()`) and checkpoints 117-121 (five
+earlier read-side call sites) closed this project's fabricated-confidence
+disclosure gap everywhere a *filter* could silently match zero real
+results. This session found a sixth, structurally different instance: a
+*persisted budget record itself*, not a filter, carrying the same
+fabricated confidence onward into every later read, with no annotation
+surviving past the one print statement checkpoint 125 added.
+
+The chain: `main_v2.submit_task()` accepts an unrecognized `--dept`/API
+`department` on purpose (`create_department()` means an unrecognized name
+can be legitimate) and now prints a `Note:` line once, at submission.
+But `task_executor_v2.DepartmentHeadAgent.__init__()` is what actually
+*creates* the department's budget record, via
+`budget_manager.ensure_allocated(department,
+DepartmentManager.get_monthly_budget(department))` -
+`get_monthly_budget()` falls back to a flat $10,000/mo for any name
+`DepartmentManager.get_departments()` doesn't recognize. That call had no
+way to say so: the `DepartmentBudget` it persists is byte-for-byte
+identical in shape to a real department's. Every read after that point -
+critically, `tools.py`'s `get_department_budget()`, the one surface an
+agent calls *mid-reasoning*, in a different process, long after
+submission's one-time print has scrolled off - saw a fully-populated,
+confident budget with no way to tell it apart from real configuration.
+
+Confirmed live, direct `ToolRegistry.execute()` call against a
+`BudgetManager` already carrying a task-seeded `"mktng_ops"` budget:
+
+```
+registry.execute("get_department_budget", {"department": "mktng_ops"})
+-> ok=True {"department": "mktng_ops", "allocated": 10000, "spent": 0.0,
+            "reserved": 0, "available": 10000.0, "utilization_pct": 0.0}
+```
+
+No note at all, even though `"mktng_ops"` is not a real department - and
+the existing `allocated is None` check in `get_department_budget()`
+can't catch this (a budget object genuinely exists by then), and neither
+can the numbers (a real department can legitimately also be allocated
+exactly $10,000 - see `tests/test_tools.py`'s own `"qa_tools_eng"`
+fixture). Reproduced through the full real CLI pipeline too (`submit
+--dept mktng_ops` -> `process` -> a direct tool-registry read against the
+resulting `data/budgets.json`, in an isolated temp dir): the submission
+prints checkpoint 125's `Note:` line once, and every reading afterward -
+the only kind an agent mid-reasoning would ever see - was silent.
+
+### 🔧 Fix
+
+**`budgets.py`**: `DepartmentBudget` gains a new field,
+`unrecognized_department: bool = False`, recorded once at creation and
+never re-derived later. `allocate()`/`ensure_allocated()` both gain a
+matching `unrecognized_department` kwarg (default `False`, so every
+existing caller - an explicit admin allocation, a real department's
+`config.json`-seeded budget, a test's own synthetic namespace - is
+unaffected) that does nothing but get stamped onto the new
+`DepartmentBudget`; it never changes what gets allocated or refuses the
+call, the same "disclose, don't refuse" shape every prior checkpoint in
+this family uses.
+
+**`task_executor_v2.py`** (`DepartmentHeadAgent.__init__`) and
+**`workflows.py`** (`get_next_step()`'s approval-gated-step budget seed)
+- the two real call sites that create a budget for a department name they
+didn't choose - now pass
+`unrecognized_department=(department not in
+DepartmentManager.get_departments())` at the one moment they already know
+the answer, instead of leaving it to be guessed back out of the numbers
+later (which, per above, can't be done reliably).
+
+**`tools.py`**'s `get_department_budget()` reads the flag back: when
+`budget.unrecognized_department` is `True`, the payload gains the same
+style of `"note"` field checkpoint 117's `get_department_capacity()` fix
+already added for its own sibling gap, naming that the budget was
+auto-created from a flat fallback and pointing at `list_departments`.
+
+Deliberately **not** done: validating `department` against
+`DepartmentManager.get_departments()` at *read* time in
+`get_department_budget()` (the checkpoint 117-121 shape). That was tried
+and rejected - it would flag every test's own synthetic department
+namespace (`"qa_tools_eng"` and similar, allocated directly via
+`allocate()`) as "unrecognized," which `tests/test_capacity_tool_unknown_
+department_note.py`'s existing `test_budget_tool_unaffected_by_this_
+change` already pins must never happen. The intrinsic flag, set only by
+the two callers that actually fabricate a department on the system's
+behalf, is the only signal that distinguishes "nobody real configured
+this" from "a test (or a real `create_department()` caller) deliberately
+set this up," since the numbers and the name alone cannot.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+`get_department_budget()` now returns an extra `"note"` key for a budget
+whose department was unrecognized at creation time - scoped to exactly
+the departments checkpoint 125 already flagged as fallback-fabricated at
+submission. A real department's budget, and a budget any test allocates
+directly via `allocate()`/`ensure_allocated()` without the new kwarg, are
+byte-for-byte unaffected. `DepartmentBudget`'s on-disk shape gains one new
+field (`unrecognized_department`); existing `data/budgets.json` entries
+load with the dataclass default (`False`), so no migration is needed.
+
+### 🧪 Validation
+
+New `tests/test_budget_tool_unrecognized_department_persists.py`, 4
+tests: (1) a real `DepartmentHeadAgent` constructed for an unrecognized
+department, run end-to-end through the real pipeline, then read back via
+a *fresh* `ToolRegistry`/`BudgetManager` pair gets the note; (2) the
+identical real-pipeline construction for a real department (`engineering`)
+gets no spurious note; (3) a department allocated directly via
+`allocate()` - the pattern every isolated test fixture in this suite
+uses - still gets no note, pinning the design constraint that ruled out
+read-time validation; (4) the flag is set once at creation and a later
+`ensure_allocated()` call for the same department (whatever it passes)
+cannot retroactively flip it.
+
+Confirmed the test catches the regression: stashed the fix, re-ran - failed
+immediately and deterministically (`AttributeError: 'DepartmentBudget'
+object has no attribute 'unrecognized_department'`); restored the fix,
+re-ran clean. `python3 -m py_compile budgets.py task_executor_v2.py
+workflows.py tools.py tests/test_budget_tool_unrecognized_department_
+persists.py` - clean. New test file run twice back-to-back - both green
+(dollar totals differ only because state accumulates across runs within
+the same process, same as every other test in this suite). Full
+`tests/test_*.py` suite - **109/109 files, twice back-to-back, zero
+failures** - independently re-run and confirmed after the fact, not just
+taken on report. Exercised live through the real CLI end-to-end in an
+isolated temp dir (`submit --dept mktng_ops` -> `process` -> a direct
+tool-registry read against the resulting `data/budgets.json`): the note
+appears for `mktng_ops`, stays absent for a never-touched real department
+read the same way. Restored `data/agent_states.json`/
+`data/performance_metrics.json` and removed every generated
+`data/budgets.json`/`data/workflows.json` after every run, per
+`CLAUDE.md`.
+
+### 🔬 Research (Slice 6 re-check: security advisories touching `http.server`)
+
+Checkpoint 125's Next Steps named slice 6 as due per the rotation; the
+full six-slice date table confirms it (last checked 2026-12-08, oldest of
+all six). Searched for anything new since then. **Four CVEs turned up
+that this log hasn't seen before** - `CVE-2026-116566`
+(`socket.getaddrinfo()` accepting embedded null bytes in host/port,
+enabling connection redirection), `CVE-2026-1502` (`http.client` proxy
+CONNECT tunnel header CRLF injection), `CVE-2026-103995` (`http.client`
+response body/chunk-length parsing mishandling non-hex/negative values),
+and `CVE-2026-124249` (`http.cookiejar` deleting another domain's cookies
+via a crafted expired `Set-Cookie`). **None apply to this codebase**,
+confirmed by grepping the entire non-test tree: `web_server.py` only ever
+acts as an HTTP *server* (`http.server`/`socketserver`), never a client,
+so `http.client`'s parsing/tunnel CVEs and `http.cookiejar` have no
+reachable call site here at all. The only outbound HTTP code
+(`llm_provider.py`'s real-provider branches) goes through third-party SDK
+packages (`requests`, `anthropic`, `openai`) - confirmed none of the
+three are installed in this environment (`ModuleNotFoundError` on all
+three) - and even when configured, those SDKs use their own HTTP stacks
+(`urllib3`/`httpx`), not this codebase's own code calling
+`socket.getaddrinfo()`/`http.client`/`http.cookiejar` directly, which a
+full-tree grep confirms doesn't happen anywhere in this project's own
+source. **No code or dependency change.** Full detail and sources in
+`RESEARCH_LOG.md`'s 2026-12-13 entry.
+
+### 📝 Next Steps
+
+- **Closed this session**: `get_department_budget()`'s fabricated-
+  confidence gap for a department whose budget was auto-created by
+  `ensure_allocated()`'s flat-default fallback - the sixth instance of the
+  checkpoint 117-121/125 disclosure-gap family, and the first one that
+  lives in persisted state rather than a read-time filter. `budgets.py`'s
+  `DepartmentBudget.unrecognized_department` field is now the mechanism
+  any future read site in this family can check, the same way
+  `KNOWN_TASK_STATUSES`/`DepartmentManager.get_departments()` already
+  serve the filter-shaped instances.
+- A background research fork spent real effort this session ruling out
+  several near-misses before landing on the one above, for the record
+  (not reopened, no code changed for any of them): `CapacityManager.
+  snapshot()`/`is_over_capacity()`/`earliest_relief()`'s own lack of
+  department validation (already disclosed at its only user-input-
+  reachable call site, `tools.py`'s `get_department_capacity()`,
+  checkpoint 117 - every other caller iterates
+  `DepartmentManager.get_departments()`); `strategy.py`'s greedy donor/
+  recipient "dust" (<$0.01) handling in `propose_reallocations()` (the
+  remaining/donor decrements are correctly nested inside the `amount >
+  0.01` guard - a first read suggested otherwise, re-reading the actual
+  indentation ruled it out); `workflows.py`'s `check_complete()` reading
+  `all()` as vacuously `True` over an empty `step_status` dict (a real gap
+  in the abstract, but no live path registers or instantiates a zero-step
+  `WorkflowTemplate` today - every template is one of the fixed hardcoded
+  factories `main_v2.py`'s `WORKFLOW_TEMPLATES` dict wires up, all with
+  real steps); and `task_executor_v2.py:570`'s dead `quality_score = 0.0`
+  initializer (confirmed still unreachable - every real `TaskExecutor`
+  construction site always passes a real `LLMProvider()`). Also confirmed
+  `DAILY_ROUTINE_PROMPT.md`'s own named backlog (declared
+  `expertise_areas` in `config.json`, `delegate_to` as an agent tool, real
+  token cost visible to budgets) is **already fully implemented** in
+  current code - that file has drifted from what's actually landed and is
+  worth a sync pass from its owner per its own instructions, independent
+  of any code change.
+- Next session's research slice should be slice 1 (model/provider
+  landscape, last checked 2026-12-07) per the rotation - re-derive against
+  the full six-slice table before relying on this note.
+- All standing policy-question items from checkpoints 42-125's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split (intentional, unchanged),
+  `rank_candidate()`'s `workload_factor` ranking-quality note, the
+  negation-handling residual limits, `strategy.py`'s
+  `apply_reallocations()` lock-bypass (still no live concurrent caller),
+  checkpoint 109's resurfaced `can_execute()` `skill_level < 4` skill-gap-
+  bypass policy question, the `llm_provider.py` mock-provider's never-
+  filters-`list_tasks`-by-`status` design question, and whether
+  `OrganizationDecisionMaker` should be wired up or retired - unchanged,
+  still open. The skill_level gate remains the most actionable owner
+  decision pending.
+
+### Files Modified
+- `budgets.py` - `DepartmentBudget.unrecognized_department` field;
+  `allocate()`/`ensure_allocated()` gain the matching kwarg.
+- `task_executor_v2.py` - `DepartmentHeadAgent.__init__()`'s
+  `ensure_allocated()` call now passes `unrecognized_department`.
+- `workflows.py` - `get_next_step()`'s equivalent `ensure_allocated()`
+  call, same change.
+- `tools.py` - `get_department_budget()` discloses the flag via a `"note"`
+  field.
+- `tests/test_budget_tool_unrecognized_department_persists.py` - new, 4
+  tests.
+- `RESEARCH_LOG.md` - 2026-12-13 slice 6 re-check entry.
+
+---
+
 # Daily Progress Report - December 12, 2026
 
 ## 🔎 CHECKPOINT 125: `submit_task()`'S `department` OVERRIDE HAD THE WRITE-SIDE VERSION OF THE FABRICATED-CONFIDENCE BUG CHECKPOINTS 117-121 CLOSED ON THE READ SIDE

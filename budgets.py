@@ -61,6 +61,17 @@ class DepartmentBudget:
     # Funds held for in-flight approvals so two concurrent requests can't
     # both pass a check against the same uncommitted dollars.
     reserved: Dict[str, float] = field(default_factory=dict)
+    # True only when this budget was first created by ensure_allocated()'s
+    # flat-default fallback (DepartmentManager.get_monthly_budget()'s $10,000
+    # default) for a department name DepartmentManager.get_departments()
+    # didn't recognize at that moment - never set by allocate()'s other
+    # callers, including a test's own injected, isolated department
+    # namespace (e.g. tests/test_tools.py's "qa_tools_eng"), which is real
+    # data from this budget's own point of view and must read exactly as
+    # clean as a real department's. Recorded once, at creation, and never
+    # revisited - see tools.py's get_department_budget() for the read side
+    # this exists to inform.
+    unrecognized_department: bool = False
 
     def period_elapsed(self, now: Optional[datetime] = None) -> bool:
         """True once this budget's period has fully run its length.
@@ -226,22 +237,40 @@ class BudgetManager:
         for budget in self.budgets.values():
             self._roll_if_due(budget)
 
-    def allocate(self, department: str, amount: float, period: str = "monthly") -> DepartmentBudget:
-        """Set (or reset) a department's budget for a new period."""
+    def allocate(self, department: str, amount: float, period: str = "monthly",
+                 unrecognized_department: bool = False) -> DepartmentBudget:
+        """Set (or reset) a department's budget for a new period.
+
+        `unrecognized_department` is just recorded onto the new
+        DepartmentBudget (see its own field comment) - it never changes
+        what gets allocated or refuses the call. An explicit admin
+        allocation, a real department's config.json-driven seed, and a
+        test's own synthetic namespace all leave it at the default False;
+        only ensure_allocated()'s callers that already know they're
+        falling back for an unrecognized name pass True.
+        """
         with self._lock:
-            self.budgets[department] = DepartmentBudget(department=department, allocated=amount, period=period)
+            self.budgets[department] = DepartmentBudget(
+                department=department, allocated=amount, period=period,
+                unrecognized_department=unrecognized_department)
             self.save()
             return self.budgets[department]
 
-    def ensure_allocated(self, department: str, amount: float, period: str = "monthly") -> DepartmentBudget:
+    def ensure_allocated(self, department: str, amount: float, period: str = "monthly",
+                          unrecognized_department: bool = False) -> DepartmentBudget:
         """Allocate a starting budget only if the department doesn't have one yet.
 
         Lets callers seed a default budget on first use (e.g. from config.json)
         without resetting spend that's already been tracked for the period.
+
+        `unrecognized_department` only matters the moment a budget is first
+        created here - once one already exists for `department`, this call
+        is a no-op read and the flag recorded at creation stands.
         """
         with self._lock:
             if department not in self.budgets:
-                return self.allocate(department, amount, period)
+                return self.allocate(department, amount, period,
+                                      unrecognized_department=unrecognized_department)
             return self.budgets[department]
 
     def get_budget(self, department: str) -> Optional[DepartmentBudget]:

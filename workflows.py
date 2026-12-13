@@ -720,7 +720,16 @@ class WorkflowEngine:
 
             if next_step.requires_approval and next_step.estimated_cost > 0:
                 department = next_step.budget_dept()
-                self.budget_manager.ensure_allocated(department, DepartmentManager.get_monthly_budget(department))
+                # Same disclosure task_executor_v2.py's identical
+                # ensure_allocated() call records (see its own comment):
+                # every stock template's steps name a real department today,
+                # so this is always False in practice, but a custom step
+                # naming a typo'd department would otherwise fund itself
+                # from the same silent $10,000 fallback with no way for
+                # get_department_budget() to tell.
+                self.budget_manager.ensure_allocated(
+                    department, DepartmentManager.get_monthly_budget(department),
+                    unrecognized_department=department not in DepartmentManager.get_departments())
                 reference = self._budget_reference(instance_id, next_step.step_id)
                 reserved, reason = self.budget_manager.reserve_funds(department, reference, next_step.estimated_cost)
                 if not reserved:
