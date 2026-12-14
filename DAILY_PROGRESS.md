@@ -1,3 +1,203 @@
+# Daily Progress Report - December 14, 2026
+
+## 🔎 CHECKPOINT 127: `get_recommendations()`'S `training_needed` RECOMMENDATION FIRED AT A 70% THRESHOLD BUT TOLD EVERY READER THE TARGET WAS 95%
+
+### Housekeeping: local `main` had drifted from `origin/main` again, same shape as checkpoints 119/121/126 - nothing lost
+
+Session started with local `HEAD` detached one commit ahead of local
+`main` (`b7acfaa`, checkpoint 126's own commit). Checked before acting,
+the same way checkpoint 126 did for checkpoint 125's identical shape:
+`git merge-base --is-ancestor` confirmed `b7acfaa` was a clean fast-forward
+of local `main`, and `git fetch origin` showed `origin/main` was
+**already** at `b7acfaa` - only the local branch pointer was stale, same
+as every prior occurrence of this pattern. Fast-forwarded local `main` to
+match, confirmed `git push` reported "Everything up-to-date", and ran the
+full 109-file suite before starting new work - all green. No data loss,
+nothing to re-push. This recurring shape (four times now: checkpoints 119,
+121, 126, and this session) is worth the owner's attention as a container-
+lifecycle quirk, not a code bug - noted again in Next Steps below.
+
+### 🐛 Proven live before touching anything
+
+Surveyed the files this project's long-running fabricated-confidence/
+truthy-zero/silent-escalation bug family hadn't yet reached:
+`visualization.py`, `agent_loop.py`, `strategy.py`, `core.py` (all clean
+or already-flagged policy questions), then a background research pass
+across `web_server.py`, `tools.py`, `departments.py`, `agent_state.py`,
+`llm_provider.py`, `workflows.py`, and `task_executor_v2.py` - every
+suspicious pattern found there traced back to something already fixed or
+already flagged as a standing policy question. The one genuinely new,
+fresh, provable defect was in `performance.py`'s
+`PerformanceAnalytics.get_recommendations()`:
+
+```python
+# before this session
+for agent in self.agent_metrics.values():
+    if agent.success_rate < 0.7:
+        recommendations.append({
+            "type": "training_needed",
+            ...
+            "issue": f"Success rate {agent.success_rate:.0%} below target 95%",
+            ...
+        })
+```
+
+The comparison that decides whether this recommendation fires at all uses
+`0.7`. The text it writes when it fires claims the target is `95%` - a
+number this method never actually checks against, on every single firing,
+unconditionally. This isn't a tricky edge case; the string was simply
+wrong the whole time.
+
+Confirmed live, two ways, before writing a line of fix:
+
+```
+>>> # An agent genuinely below the REAL threshold
+>>> m.success_rate = 0.4  # via the real record_task() path, 4 successes / 6 failures
+>>> get_recommendations()
+[{'type': 'training_needed', 'agent': 'Alice',
+  'issue': 'Success rate 40% below target 95%', ...}]   # claims 95%, code used 0.7
+
+>>> # An agent BELOW the claimed 95% target but ABOVE the real 0.7 one
+>>> m.success_rate = 0.8  # 8 successes / 2 failures
+>>> get_recommendations()
+[]   # nothing flagged - proving 95% was never the operative number at all
+```
+
+The second case is the real proof: 80% success is below the text's own
+claimed "target 95%" and still gets zero recommendations, because the
+code was never checking against 95% in the first place. Reachable through
+two real, live production paths - `generate_report()` (the CLI `report`
+command) and `web_server.py`'s `build_report_payload()` (the dashboard's
+`/api/report`) - not dead code, not a hypothetical.
+
+### 🔧 Fix
+
+Named the threshold once, in `performance.py`, and used that same value
+in both the comparison and the disclosed text, so the two can never drift
+apart again the way they already had:
+
+```python
+low_success_rate_threshold = 0.7
+for agent in self.agent_metrics.values():
+    if agent.success_rate < low_success_rate_threshold:
+        recommendations.append({
+            ...
+            "issue": f"Success rate {agent.success_rate:.0%} below target "
+                     f"{low_success_rate_threshold:.0%}",
+            ...
+        })
+```
+
+Per CLAUDE.md's "if a number is not what its name claims, say so where it
+is computed" rule: the fix makes the *claim* true by correcting the text
+to match the threshold the code already, actually uses (`0.7` → "70%"),
+rather than changing the threshold itself to match the old text's "95%".
+Moving the real cutoff from 70% to 95% would flag far more agents for
+training - a behavior change with real staffing implications that is a
+policy call for the owner, not something to decide incidentally while
+fixing a text-accuracy bug.
+
+### Behavior change: no (text-accuracy fix only), named here per CLAUDE.md anyway
+
+Which agents get flagged, and when, is completely unchanged - the
+comparison was always `< 0.7` and still is. Only the disclosed number in
+the "issue" string changed, from a false "95%" to the real "70%". Flagged
+under this heading per CLAUDE.md's instruction to say so even when the
+happy-path *logic* didn't move, because the text a human or dashboard
+reads absolutely did.
+
+### 🧪 Validation
+
+New `tests/test_training_needed_threshold_disclosure.py`, 3 tests: (1) an
+agent genuinely below the real 0.7 threshold gets flagged with "70%" in
+the text and never "95%"; (2) an agent at 80% - below the old fictional
+95% target, above the real 0.7 one - gets no recommendation, pinning the
+proof that 95% was never real; (3) an agent at exactly 70% stays quiet,
+pinning the strict `<` boundary. All three built through the real
+`record_task()` path, not by poking `success_rate` directly.
+
+Confirmed the tests catch the regression: `git stash` (reverting
+`performance.py` to pre-fix) made the first test fail immediately and
+deterministically (`AssertionError: the disclosed target must match the
+threshold the code actually used`, with the pre-fix output showing the
+literal "below target 95%" string); `git stash pop` restored the fix and
+all three passed again. `python3 -m py_compile performance.py
+tests/test_training_needed_threshold_disclosure.py` - clean. New test
+file run twice back-to-back - identical output both times (it cleans up
+its own `data/test_training_needed*.json` files at both start and end).
+Full `tests/test_*.py` suite - **110/110 files, twice back-to-back, zero
+failures**. Exercised live through the real `generate_report()` path in
+an isolated temp dir (a struggling agent driven through `record_task()`)
+- confirmed the real CLI-facing report text now reads "Success rate 30%
+below target 70%", consistent with the agent actually being flagged.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed every generated `data/budgets.json`/`data/workflows.json` after
+every run, per CLAUDE.md.
+
+### 🔬 Research (Slice 1 re-check: model/provider landscape)
+
+Checkpoint 126's Next Steps named slice 1 as due per the rotation (oldest
+of all six, last fully checked 2026-12-07). Re-verified against the
+primary Anthropic source: both model IDs `llm_provider.py` hardcodes
+(`claude-sonnet-5`, `claude-opus-5`) remain Active with unchanged
+tentative retirement dates. The OpenAI side remains unreachable from this
+environment (`developers.openai.com` - `ENOTFOUND`, the same failure
+recorded on three prior checks) and the underlying reason no code change
+follows is unchanged: `anthropic`/`openai`/`requests` are not installed
+here, so `LLMProvider` always resolves to the mock provider regardless.
+**No code or dependency change.** Full detail in `RESEARCH_LOG.md`'s new
+2026-12-14 entry.
+
+### 📝 Next Steps
+
+- **Closed this session**: the `training_needed` recommendation's
+  threshold/disclosure mismatch (`0.7` enforced, `95%` claimed) -
+  `performance.py` now derives both from one named value.
+- **New, noticed but not pursued**: the local-`main`-drifts-from-
+  `origin/main`-on-session-start pattern has now recurred four times
+  (checkpoints 119, 121, 126, and this session's opening). Each time it
+  turned out to be harmless (origin already had the work; only the local
+  branch pointer was stale), but a session that skipped the
+  `merge-base --is-ancestor`/`git fetch` check before acting could, in a
+  genuinely-different scenario, mistake stale-but-safe for lost-and-unsafe
+  or vice versa. Worth the owner's attention as a container-lifecycle
+  question (why does a fresh container's local `main` not already track
+  `origin/main` after a prior session pushed?) - not a code defect in this
+  repository, so not fixed here.
+- Next session's research slice should be slice 2 (ecosystem, last
+  checked 2026-12-10) per the rotation - re-derive against the full
+  six-slice table before relying on this note.
+- All standing policy-question items from checkpoints 42-126's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (double negation, clause-spanning scope, sarcasm - by design,
+  per checkpoint 97/98), `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, `workflows.py`'s `WorkflowManager.
+  save()` race (flagged as a likely sibling of checkpoints 113/114, not
+  yet proven live - a future session's "prove it live" starting point is
+  finding or building a concurrent caller), `task_executor_v2.py:570`'s
+  dead `quality_score = 0.0` initializer, and whether `OrganizationDecision
+  Maker` should be wired up or retired - unchanged, still open. The
+  skill_level gate remains the most actionable owner decision pending.
+
+### Files Modified
+- `performance.py` - `get_recommendations()`'s `training_needed` check
+  now names its threshold once (`low_success_rate_threshold = 0.7`) and
+  uses it in both the comparison and the disclosed "issue" text.
+- `tests/test_training_needed_threshold_disclosure.py` - new, 3 tests.
+- `RESEARCH_LOG.md` - 2026-12-14 slice 1 re-check entry.
+
+---
+
 # Daily Progress Report - December 13, 2026
 
 ## 🔎 CHECKPOINT 126: `get_department_budget()` STILL FABRICATED CONFIDENCE AFTER A TASK ACTUALLY RAN - CHECKPOINT 125 ONLY DISCLOSED IT ONCE, AT SUBMISSION, NEVER IN THE PERSISTED STATE A LATER TOOL CALL READS

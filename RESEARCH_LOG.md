@@ -18,6 +18,52 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-14 — Slice 1 re-check: model/provider landscape (NOTHING CHANGED)
+
+Checkpoint 126's Next Steps named slice 1 as due per the rotation (last
+fully checked 2026-12-07) - the full six-slice table confirms it's the
+oldest: 1 (12-07) < 6 (12-13) < 3 (12-11) < 5 (12-12) < 2/4 (not
+re-derived this session, but neither is close to displacing 1).
+
+**Anthropic side: re-confirmed unchanged.**
+`platform.claude.com/docs/en/about-claude/model-deprecations` is still
+reachable and lists both model IDs `llm_provider.py`'s
+`_call_anthropic()`/`_call_anthropic_tools()` hardcode as **Active**, same
+dates as the 2026-12-07 check: `claude-sonnet-5` (not sooner than June 30,
+2027), `claude-opus-5` (not sooner than July 24, 2027). The full table now
+also lists newer siblings (`claude-sonnet-5-5`, `claude-opus-5-5`,
+`claude-fable-5-2`, `claude-mythos-5-2`, etc.) as Active too, and records
+`claude-sonnet-4-5-20250929` as having since retired on Anthropic-operated
+platforms (2026-11-30) - none of that touches this codebase, which never
+references any ID newer or older than the two it already hardcodes.
+
+**OpenAI side: still unverified, still blocked.** `developers.openai.com`
+still fails DNS resolution from this environment's egress proxy
+(`ENOTFOUND`) - the same failure recorded on 2026-12-07, 2026-11-27, and
+2026-09-11. Not retried against a different OpenAI host this session, per
+the standing "don't re-probe an already-known network block" rule the
+2026-12-07 entry already applied.
+
+**Why no code change follows:** unchanged from every prior slice-1
+entry - `anthropic`/`openai`/`requests` remain not installed in this
+environment (confirmed by the same `ModuleNotFoundError` every provider-
+related entry in this log has hit), so `LLMProvider.detect_providers()`
+can never mark either provider available here regardless of what the real
+APIs do, and `generate()`/`generate_with_tools()` always resolve to the
+mock provider. The OpenAI-side model-ID risk stays open and blocked for
+the same structural, environment-level reason it always has.
+
+**No action needed this run.** Slice 1 is exactly where 2026-12-07 left
+it. Rotation pointer now slice 2 (last checked 2026-12-10, unless a future
+session re-derives the table and finds a different one older) for the
+next session that picks the ecosystem rotation.
+
+Sources: [Anthropic model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations)
+(primary, reachable, this date); OpenAI deprecations remain unreachable
+from this environment (`developers.openai.com` — `ENOTFOUND`).
+
+---
+
 ## 2026-12-13 — Slice 6 re-check: security advisories touching `http.server` (FOUR NEW CVEs FOUND, NONE APPLICABLE)
 
 Checkpoint 125's Next Steps named slice 6 as due; the full six-slice date

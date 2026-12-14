@@ -333,13 +333,20 @@ class PerformanceAnalytics:
         if not self.agent_metrics:
             return recommendations
 
-        # Check for low performers
+        # Check for low performers. The threshold lives in one place so the
+        # comparison and the disclosed target can never drift apart again -
+        # they used to: this fired at 0.7 but told the reader the target was
+        # 95%, a number nothing in this method ever actually checked against
+        # (confirmed live: an agent at 80% success - below the claimed 95%
+        # target, above the real 0.7 one - got no recommendation at all).
+        low_success_rate_threshold = 0.7
         for agent in self.agent_metrics.values():
-            if agent.success_rate < 0.7:
+            if agent.success_rate < low_success_rate_threshold:
                 recommendations.append({
                     "type": "training_needed",
                     "agent": agent.name,
-                    "issue": f"Success rate {agent.success_rate:.0%} below target 95%",
+                    "issue": f"Success rate {agent.success_rate:.0%} below target "
+                             f"{low_success_rate_threshold:.0%}",
                     "action": f"Provide training or mentoring for {agent.name}"
                 })
 
