@@ -3,8 +3,12 @@
 Team Agent System v2 - Main CLI with Event Bus & Parallel Execution
 """
 import sys
+import os
 import json
 import time
+import fcntl
+import tempfile
+import contextlib
 from pathlib import Path
 from datetime import datetime
 from llm_provider import LLMProvider
@@ -27,7 +31,65 @@ WORKFLOW_TEMPLATES = {
 
 DATA_DIR = Path("data")
 TASKS_FILE = DATA_DIR / "tasks.json"
+TASKS_LOCK_FILE = DATA_DIR / "tasks.lock"
 RESULTS_DIR = DATA_DIR / "results"
+
+
+@contextlib.contextmanager
+def _tasks_file_lock():
+    """Serializes every read-modify-write-then-persist sequence against
+    TASKS_FILE - across threads AND across separate OS processes.
+
+    Unlike budgets.py/agent_state.py/performance.py/workflows.py (checkpoints
+    113/114), which guard one shared in-memory manager instance with a
+    threading.RLock, TASKS_FILE has no such owner: submit_task()/
+    process_tasks() are plain module functions that any number of
+    independent `main_v2.py` invocations - two CLI commands run at once, or
+    a CLI command racing web_server.py's dashboard, which calls these same
+    functions under its own in-process-only `_write_lock` - can call with no
+    shared Python process, so a threading lock alone cannot close the gap
+    between them. Confirmed live before this fix: 60 threads calling
+    submit_task() concurrently with zero synchronization left only 4/60
+    tasks on disk - most calls raised an uncaught
+    `json.JSONDecodeError: Expecting value` reading TASKS_FILE mid-write by
+    another thread (a torn/empty file, not a stale one), and the rest
+    silently overwrote each other's work.
+
+    fcntl.flock is POSIX-only. Acceptable here, unlike the stdlib-only rule
+    being read as "must run on Windows": nothing in this repo (README,
+    QUICKSTART, CLAUDE.md) claims Windows support, and this is standard
+    library, not a third-party dependency - but it's a real, narrower
+    platform assumption than the threading.RLock fixes above needed, so it's
+    named here rather than left implicit.
+    """
+    DATA_DIR.mkdir(exist_ok=True)
+    with open(TASKS_LOCK_FILE, "a+") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+def _write_tasks_atomically(tasks: list):
+    """Persists TASKS_FILE via write-to-temp-then-os.replace(), so a reader
+    that takes no lock at all (list_tasks()/show_task()/show_status()/
+    web_server.py's _tasks() - deliberately unlocked, see _tasks_file_lock()'s
+    docstring for why that's safe only once writes are atomic) can never
+    observe a truncated file mid-write, only the complete old content or the
+    complete new content. os.replace() is an atomic rename on POSIX and on
+    Windows alike. Without this, the direct `open(path, "w")` this project
+    used before truncates the file the instant it opens, before json.dump()
+    has written a single byte - exactly the window the live repro above hit.
+    """
+    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".tasks.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(tasks, f, indent=2)
+        os.replace(tmp_path, TASKS_FILE)
+    except BaseException:
+        os.unlink(tmp_path)
+        raise
 
 
 def _flag_value(flag: str):
@@ -43,7 +105,14 @@ def _flag_value(flag: str):
 
 
 def init_system():
-    """Initialize directories and files."""
+    """Initialize directories and files.
+
+    Not wrapped in _tasks_file_lock(): two processes racing this
+    check-then-create would at worst both write the identical literal "[]"
+    - unlike submit_task()/process_tasks() below, there's no distinct
+    "modify" step for a second writer to clobber, so this one is left
+    unlocked deliberately, not by oversight.
+    """
     DATA_DIR.mkdir(exist_ok=True)
     RESULTS_DIR.mkdir(exist_ok=True)
 
@@ -62,9 +131,6 @@ def submit_task(description: str, department=None, estimated_hours: float = None
         return None
 
     init_system()
-
-    tasks = json.loads(TASKS_FILE.read_text())
-    task_id = str(len(tasks) + 1).zfill(4)
 
     if department:
         # An explicit --dept/API department bypasses route_task() (which
@@ -95,18 +161,26 @@ def submit_task(description: str, department=None, estimated_hours: float = None
     if estimated_hours is None:
         estimated_hours = DepartmentManager.estimate_hours(description)
 
-    task = {
-        "id": task_id,
-        "description": description,
-        "department": department,
-        "estimated_hours": estimated_hours,
-        "status": "queued",
-        "created_at": datetime.now().isoformat(),
-        "result": None
-    }
+    # Reading the current task list, minting this task's id from its length,
+    # and persisting the appended list back all have to happen as one
+    # atomic unit against every other submit_task()/process_tasks() call -
+    # see _tasks_file_lock()'s docstring for the live repro this closes.
+    with _tasks_file_lock():
+        tasks = json.loads(TASKS_FILE.read_text())
+        task_id = str(len(tasks) + 1).zfill(4)
 
-    tasks.append(task)
-    TASKS_FILE.write_text(json.dumps(tasks, indent=2))
+        task = {
+            "id": task_id,
+            "description": description,
+            "department": department,
+            "estimated_hours": estimated_hours,
+            "status": "queued",
+            "created_at": datetime.now().isoformat(),
+            "result": None
+        }
+
+        tasks.append(task)
+        _write_tasks_atomically(tasks)
 
     print(f"✓ Task {task_id} submitted to {department.upper()} (est. {estimated_hours}h)")
     return task_id
@@ -145,54 +219,69 @@ def process_tasks(parallel=True):
     bus = EventBus()
     executor = TaskExecutor(llm, bus=bus, max_workers=4)
 
-    tasks = json.loads(TASKS_FILE.read_text())
-    queued = [t for t in tasks if t["status"] == "queued"]
+    # Held for this whole function, not just the read and the final write -
+    # see _tasks_file_lock()'s docstring. A narrower lock (just around the
+    # read, then again just around the write) would still lose a task:
+    # read tasks at T1, a concurrent submit_task() appends a new one to disk
+    # at T2, this function's in-memory `tasks` (still the stale T1 snapshot)
+    # overwrites the file at T3 - no interleaved writes, no corruption, just
+    # a silent clobber. Same whole-operation-locked shape checkpoint 113
+    # used for budgets.py/agent_state.py/performance.py's own read-modify-
+    # write-then-persist sequences, for the identical reason. Cost, named
+    # per CLAUDE.md: a submit_task() from another process now blocks for
+    # this entire run (which can include real LLM calls), not just a quick
+    # file write - acceptable at this project's real scale, and strictly
+    # safer than the silent data loss it replaces.
+    with _tasks_file_lock():
+        tasks = json.loads(TASKS_FILE.read_text())
+        queued = [t for t in tasks if t["status"] == "queued"]
 
-    if not queued:
-        print("No queued tasks.")
-        return
+        if not queued:
+            print("No queued tasks.")
+            return
 
-    print(f"\n🚀 Processing {len(queued)} task(s)...")
-    if parallel and len(queued) > 1:
-        print(f"   Mode: PARALLEL ({min(4, len(queued))} workers)")
-    else:
-        print(f"   Mode: SEQUENTIAL")
+        print(f"\n🚀 Processing {len(queued)} task(s)...")
+        if parallel and len(queued) > 1:
+            print(f"   Mode: PARALLEL ({min(4, len(queued))} workers)")
+        else:
+            print(f"   Mode: SEQUENTIAL")
 
-    print("-" * 80)
+        print("-" * 80)
 
-    start_time = time.time()
+        start_time = time.time()
 
-    if parallel and len(queued) > 1:
-        # Parallel execution
-        # task["id"] (the zero-padded "0001" shown by `show`/`list` and the
-        # dashboard) is passed through as each tuple's 4th element so the
-        # budget expenses this execution produces carry it too - see
-        # task_executor_v2.decide_on_task()'s comment for the gap this
-        # closes: every ExpenseRecord.task_id used to be a synthetic
-        # timestamp id disconnected from the real task a human could look up.
-        task_list = [(t["department"], t["description"], t.get("estimated_hours", 1.0), t["id"])
-                     for t in queued]
-        results = executor.execute_parallel(task_list)
+        if parallel and len(queued) > 1:
+            # Parallel execution
+            # task["id"] (the zero-padded "0001" shown by `show`/`list` and
+            # the dashboard) is passed through as each tuple's 4th element
+            # so the budget expenses this execution produces carry it too -
+            # see task_executor_v2.decide_on_task()'s comment for the gap
+            # this closes: every ExpenseRecord.task_id used to be a
+            # synthetic timestamp id disconnected from the real task a
+            # human could look up.
+            task_list = [(t["department"], t["description"], t.get("estimated_hours", 1.0), t["id"])
+                         for t in queued]
+            results = executor.execute_parallel(task_list)
 
-        for i, (task, result) in enumerate(zip(queued, results)):
-            task["completed_at"] = datetime.now().isoformat()
-            task["status"] = _task_status_for_result(result)
-            task["result"] = result
-            _print_task_result(task, result)
-    else:
-        # Sequential execution
-        for task in queued:
-            result = executor.execute(
-                task["department"], task["description"], task.get("estimated_hours", 1.0),
-                task_id=task["id"]
-            )
-            task["status"] = _task_status_for_result(result)
-            task["result"] = result
-            task["completed_at"] = datetime.now().isoformat()
-            _print_task_result(task, result)
+            for i, (task, result) in enumerate(zip(queued, results)):
+                task["completed_at"] = datetime.now().isoformat()
+                task["status"] = _task_status_for_result(result)
+                task["result"] = result
+                _print_task_result(task, result)
+        else:
+            # Sequential execution
+            for task in queued:
+                result = executor.execute(
+                    task["department"], task["description"], task.get("estimated_hours", 1.0),
+                    task_id=task["id"]
+                )
+                task["status"] = _task_status_for_result(result)
+                task["result"] = result
+                task["completed_at"] = datetime.now().isoformat()
+                _print_task_result(task, result)
 
-    total_duration = time.time() - start_time
-    TASKS_FILE.write_text(json.dumps(tasks, indent=2))
+        total_duration = time.time() - start_time
+        _write_tasks_atomically(tasks)
 
     print("-" * 80)
     print(f"✓ All tasks completed in {total_duration:.2f}s")

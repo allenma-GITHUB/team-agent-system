@@ -1,3 +1,223 @@
+# Daily Progress Report - December 15, 2026
+
+## 🐛 CHECKPOINT 128: `main_v2.py`'S `TASKS_FILE` HAD **NO SYNCHRONIZATION AT ALL** - 56 OF 60 CONCURRENT TASK SUBMISSIONS WERE LOST OR CRASHED
+
+### Housekeeping: checkpoint 127's "WorkflowManager.save() race" Next Steps item was stale, not a live gap - corrected here, not re-fixed
+
+Checkpoint 127's Next Steps carried forward (unchanged since checkpoint
+113) a bullet calling `workflows.py`'s `WorkflowManager.save()` race "not
+yet proven live" and naming it as a future session's starting point.
+Investigated it first, per priority order 3 ("a real defect you can
+demonstrate"). It is not live, and never was, because the class it names
+does not exist: `grep -rn "WorkflowManager" --include=*.py .` returns
+**zero matches** anywhere in this repo. The real class, `WorkflowEngine`,
+has held a `threading.RLock()` around every mutating method and `save()`
+since **checkpoint 114**, whose own commit (`b5bdce0`) and in-code comment
+say outright: *"Proven live (not assumed)... reliably hit both of that
+checkpoint's failure shapes."* Thirteen checkpoints (114-127) repeated a
+stale "not yet proven live" line that checkpoint 114 itself had already
+closed. Corrected here rather than "fixed" a second time - there is
+nothing to fix. Session also opened with local `main` one commit behind
+`origin/main` (the same recurring container-lifecycle shape as checkpoints
+119/121/126/127); `git fetch` confirmed nothing unpushed, fast-forwarded,
+moved on. Ran the full 111-file suite before starting new work - all green.
+
+### 🐛 Proven live before touching anything
+
+With that backlog item closed as stale, swept the one file checkpoint
+127's own survey explicitly left unchecked: `main_v2.py` (it audited
+`visualization.py`/`agent_loop.py`/`strategy.py`/`core.py`/`web_server.py`/
+`tools.py`/`departments.py`/`agent_state.py`/`llm_provider.py`/
+`workflows.py`/`task_executor_v2.py` - never the CLI entry-point module
+itself).
+
+`submit_task()` and `process_tasks()` each do a plain "read `TASKS_FILE`
+-> mutate the in-memory list -> `TASKS_FILE.write_text(json.dumps(...))`"
+with **zero synchronization of any kind** - not even the in-process
+`threading.RLock()` that `budgets.py`/`agent_state.py`/`performance.py`
+(checkpoint 113) and `workflows.py` (checkpoint 114) already have around
+their own equivalent read-modify-write-then-persist sequences. Worse than
+those: `open(path, "w")` truncates the file to zero bytes **the instant it
+opens**, before `json.dump()` writes a single byte back, so a concurrent
+reader doesn't just risk a stale read - it can read an empty file and
+crash on `json.JSONDecodeError`.
+
+Confirmed live with a direct repro before writing a line of fix: 60
+threads calling `submit_task()` concurrently, no other synchronization:
+
+```
+tasks recorded on disk: 4   expected: 60
+```
+
+Most of the other 56 calls raised `json.decoder.JSONDecodeError:
+Expecting value: line 1 column 1 (char 0)` - an uncaught exception, not a
+silently-dropped task; the rest were lost to the classic
+read-modify-write clobber (two threads both read the same N-item list,
+both write back an (N+1)-item list, the second write wins and the first
+thread's new task simply never existed). This is reachable through two
+real call paths that share no Python process at all, so an in-process
+`threading.Lock` could never have closed it even if one had been added:
+**(a)** two separate `python3 main_v2.py submit`/`process` invocations run
+from a terminal (or a script) at once, and **(b)** a CLI invocation racing
+`web_server.py`'s dashboard, which calls these same two functions but only
+ever serializes them against *itself* via its own in-process `_write_lock`
+(useless against a second, independent OS process). Confirmed path (a)
+live too, not just the threaded repro: 20 genuinely separate
+`python3 main_v2.py submit ...` OS processes launched concurrently via
+shell background jobs - pre-fix, the identical corruption/loss shape;
+post-fix, all 20 persisted with 20 unique ids (see Validation).
+
+### 🔧 Fix
+
+Two changes, both in `main_v2.py`, matching the two distinct failure
+shapes above:
+
+- **`_tasks_file_lock()`**: an `fcntl.flock`-backed exclusive lock on a new
+  `data/tasks.lock` file, held for the *entire* read-modify-write-then-
+  persist body of `submit_task()` and `process_tasks()` - not just the
+  final write. A narrower lock (one around the read, a separate one around
+  the write) would still lose an update: `process_tasks()` could read a
+  stale task list, a concurrent `submit_task()` could append and persist a
+  new task in the gap, and `process_tasks()`'s later write-back would
+  silently clobber it with no corruption at all to show for it. Same
+  whole-operation-locked shape checkpoint 113 used for
+  `budgets.py`/`agent_state.py`/`performance.py`, for the identical
+  reason - adapted here with `fcntl.flock` instead of `threading.RLock`
+  because `TASKS_FILE` has no shared in-memory owner the way those three
+  classes do; the callers that need serializing against each other don't
+  even share a Python process.
+- **`_write_tasks_atomically()`**: writes to a temp file in `data/` and
+  `os.replace()`s it into place, so the three call sites that deliberately
+  take no lock at all - `list_tasks()`, `show_task()`, `show_status()`, and
+  `web_server.py`'s `_tasks()` - can never observe a truncated file, only
+  the complete old content or the complete new content. This is what
+  closes the `JSONDecodeError` crash specifically; the lock alone closes
+  only the lost-update half of the bug.
+
+`init_system()`'s own check-then-create of `TASKS_FILE` is deliberately
+**not** wrapped in the new lock - two racing calls there would at worst
+both write the identical literal `"[]"` (no distinct "modify" step for a
+second writer to clobber), so there's nothing for the lock to protect
+there. Said so at the site rather than leaving the asymmetry to look like
+an oversight.
+
+`fcntl` is POSIX-only, unlike the `threading.RLock` fixes above (which
+work anywhere Python threads do). Flagged as a real, narrower platform
+assumption rather than left implicit - but checked first: nothing in this
+repo (`README.md`, `QUICKSTART.md`, `CLAUDE.md`) claims Windows support,
+and `fcntl` is standard library, not a new dependency, so it doesn't touch
+CLAUDE.md's "zero third-party dependencies" rule either.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+Two real behavior changes, both strictly in the direction of correctness:
+`submit_task()`/`process_tasks()` invocations that overlap in time now
+serialize instead of racing - a `submit` run from a second terminal while
+`process` is running will now visibly wait for the lock rather than
+returning instantly and possibly vanishing. And `TASKS_FILE` is now never
+briefly truncated-to-empty mid-write, so a reader that happened to land in
+that window no longer has any chance of crashing. Neither changes what any
+single, non-concurrent CLI invocation computes or prints.
+
+### 🧪 Validation
+
+New `tests/test_tasks_file_concurrent_access.py`, 2 tests: (1) 40 threads
+calling `submit_task()` at once must leave exactly 40 tasks with 40 unique
+ids on disk, not a crash or a loss - the direct repro shape; (2) a task
+`submit_task()`-ed by a second thread while `process_tasks()` is still
+inside its locked, held-for-the-whole-operation section (proven by
+asserting the concurrent call has *not* completed yet, not just assuming
+it blocked) must survive `process_tasks()`'s own write-back - the
+"no corruption, but still a silent clobber" shape a lock around only the
+read or only the write would miss.
+
+Confirmed the tests catch the regression: `git stash` (reverting
+`main_v2.py` to pre-fix, the new test file is untracked so it survives the
+stash) made test 1 fail immediately with the exact pre-fix
+`JSONDecodeError` list; `git stash pop` restored the fix and both tests
+passed again. Ran the new file twice back-to-back - identical output both
+times. `python3 -m py_compile main_v2.py tests/test_tasks_file_concurrent_access.py`
+- clean. Full `tests/test_*.py` suite - **111/111 files, twice back-to-
+back, zero failures**. Exercised live through the real CLI, not just
+Python threads: 20 separate `python3 main_v2.py submit ...` OS processes
+launched concurrently in an isolated temp dir - pre-fix reproduced the
+identical corruption; post-fix, 20/20 tasks persisted with 20 unique ids.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed every generated `data/budgets.json`/`data/workflows.json` after
+every run, per CLAUDE.md.
+
+### 🔬 Research (slice 4 re-check, re-derived - not the slice 2 the prior checkpoint's note pointed at)
+
+Checkpoint 127's Next Steps pointed at slice 2 (MCP, 12-10); re-derived
+the full six-slice date table instead of trusting that single line (the
+same discipline the 2026-12-09 entry itself asked for) and found slice 4
+(durable execution, 12-09) genuinely older. Checked slice 4: two real
+November 2026 Temporal items the prior slice-4 entry's sources missed
+(Temporal Cloud Projects Public Preview, Standalone Activities GA across
+all SDKs) - neither changes the standing verdict (no Postgres on the
+table, zero-dependency constraint stands either way). Full detail in
+`RESEARCH_LOG.md`'s new 2026-12-15 entry.
+
+### 📝 Next Steps
+
+- **Closed this session**: `main_v2.py`'s unsynchronized `TASKS_FILE`
+  read-modify-write - now serialized with an `fcntl.flock` across
+  processes, and persisted atomically so no reader can ever see a torn
+  file.
+- **Corrected, not reopened**: the "WorkflowManager.save() race, not yet
+  proven live" bullet that had been copy-pasted forward since checkpoint
+  113/114 without being removed once checkpoint 114 actually closed it.
+  Worth the owner's attention as a second instance of the same
+  Next-Steps-hygiene gap checkpoint 127 already flagged for the recurring
+  "local main drift" housekeeping note - a stale bullet that nobody
+  re-verifies against the code itself can sit in the backlog for over a
+  dozen sessions looking like live work.
+- **New, noticed but not pursued**: `data/tasks.lock` (this session's new
+  lock file) is not covered by `.gitignore`'s existing `data/test_*.json`
+  rule. It never appeared in `git status` this session because every test
+  here runs in an isolated tempdir (same `IsolatedCwd` pattern as
+  `tests/test_cli_list_unknown_status_note.py`), but the *real* repo's
+  `data/` directory will grow one the first time `submit`/`process` is
+  run for real after this change ships. Same category as `data/budgets.json`/
+  `data/workflows.json` (generated, not gitignored, currently handled by
+  manual cleanup before committing per CLAUDE.md) rather than a bug - left
+  as the owner's call whether `data/tasks.lock` joins that manual-cleanup
+  list or gets its own `.gitignore` line, not decided unilaterally here.
+- All standing policy-question items from checkpoints 42-127's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (double negation, clause-spanning scope, sarcasm - by design,
+  per checkpoint 97/98), `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, `task_executor_v2.py:570`'s
+  dead `quality_score = 0.0` initializer, and whether `OrganizationDecision
+  Maker` should be wired up or retired - unchanged, still open. The
+  skill_level gate remains the most actionable owner decision pending.
+- Next session's research slice should be slice 2 (MCP spec changes, last
+  checked 2026-12-10) per the rotation - re-derive against the full
+  six-slice table before relying on this note (this session found the
+  prior note itself had picked the wrong slice).
+
+### Files Modified
+- `main_v2.py` - `submit_task()`/`process_tasks()` now serialize against
+  `TASKS_FILE` with a new `_tasks_file_lock()` (`fcntl.flock`) held across
+  their full read-modify-write-then-persist body, and persist via a new
+  `_write_tasks_atomically()` (temp file + `os.replace()`) instead of a
+  direct truncating write. `init_system()` gained a comment explaining why
+  it's deliberately left unlocked.
+- `tests/test_tasks_file_concurrent_access.py` - new, 2 tests.
+- `RESEARCH_LOG.md` - 2026-12-15 slice 4 re-check entry.
+
+---
+
 # Daily Progress Report - December 14, 2026
 
 ## 🔎 CHECKPOINT 127: `get_recommendations()`'S `training_needed` RECOMMENDATION FIRED AT A 70% THRESHOLD BUT TOLD EVERY READER THE TARGET WAS 95%

@@ -18,6 +18,50 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-15 — Slice 4 re-check: Temporal / durable execution (TWO NEW ITEMS, VERDICT UNCHANGED)
+
+Checkpoint 127's Next Steps pointed at slice 2 (MCP, last checked 2026-12-10)
+for this session - re-derived the full six-slice date table instead of
+trusting that single line, per the discipline the 2026-12-09 entry itself
+asked future sessions to apply, and it was wrong: 1 (12-14) < 2 (12-10) <
+3 (12-11) < 4 (12-09) < 5 (12-12) < 6 (12-13) - slice 4 (12-09) is the
+genuinely oldest, not slice 2 (12-10). Checked slice 4.
+
+Searched "Temporal.io news December 2026" and "temporal.io changelog
+December 2026 durable execution". **No December 2026 items exist yet**
+(today is 2026-12-15, Temporal's own site still shows November as its
+newest dated content) - but two real November items turned up that the
+2026-12-09 entry's sources missed:
+- **Temporal Cloud Projects** entered Public Preview 2026-11-19 - a
+  resource-organization feature (grouping Namespaces/Nexus Endpoints), not
+  a capability change to the workflow/replay model itself.
+- **Standalone Activities GA across all six SDKs** - lets a caller run a
+  durable background job without building a full workflow. The
+  changelog's own dated index disagrees with itself on when (2026-09-15 in
+  one place, grouped with the 2026-11-17 items in another) - flagged as a
+  source inconsistency, not resolved here, since it changes nothing either
+  way (see below).
+
+Neither changes this project's standing answer. The slice's trigger
+condition, per `DAILY_ROUTINE_PROMPT.md`, is still "relevant only if
+Postgres is ever on the table" - it is not, and CLAUDE.md's zero-
+dependency constraint stands regardless. Standalone Activities is the
+closer of the two to something `workflows.py` already does by hand
+(`WorkflowEngine`'s own step execution/retry/persistence), but adopting
+it would still mean a new third-party dependency (`temporalio`) and an
+external service (Temporal Cloud or a self-hosted server) - exactly what
+the zero-dependency, stdlib-only constraint rules out as a project
+decision, not a technical gap this finding closes.
+
+**No code change. No dependency change.** Re-ran the full six-slice table
+after this check: 1 (12-14) < 2 (12-10) < 3 (12-11) < 5 (12-12) < 6
+(12-13) < 4 (12-15, this entry) - slice 2 (MCP spec changes, 12-10) is now
+the genuinely oldest for the next session.
+
+Sources: [temporal.io/news](https://temporal.io/news), [Durable Digest: November highlights](https://temporal.io/blog/durable-digest-november-highlights), [temporal.io/changelog](https://temporal.io/changelog)
+
+---
+
 ## 2026-12-14 — Slice 1 re-check: model/provider landscape (NOTHING CHANGED)
 
 Checkpoint 126's Next Steps named slice 1 as due per the rotation (last
