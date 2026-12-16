@@ -18,6 +18,43 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-16 — Slice 2 re-check: MCP spec changes (NOTHING CHANGED)
+
+Checkpoint 128's Next Steps named slice 2 as next in rotation (last
+checked 2026-12-10) - re-derived the full six-slice date table rather
+than trusting that single forward pointer, per the standing discipline:
+1 (12-14) < 2 (12-10) < 3 (12-11) < 5 (12-12) < 6 (12-13) < 4 (12-15) -
+slice 2 is indeed the genuinely oldest.
+
+**Finding: still nothing newer than 2026-07-28.** Searched "Model
+Context Protocol MCP spec changelog December 2026" and "MCP
+specification new revision 2026". No December 2026 changelog entry
+exists anywhere in the results - the 2026-07-28 revision (stateless
+core, no `initialize`/session handshake, `Mcp-Method`/`Mcp-Name`
+headers on Streamable HTTP, `resultType` on results, RFC 9207 issuer
+checks, Dynamic Client Registration deprecated, Tasks and MCP Apps as
+official extensions) remains current. One source (Microsoft's MCP Azure
+Security Guide, checked 2026-11-26 per its own page) confirms no newer
+revision or release candidate exists, and restates SEP-3398's
+March/September cadence - next targets still 2027-03-30 and
+2027-09-28. Identical verdict to the 2026-12-10 and 2026-12-04 entries;
+no new items turned up even at the documentation-only level the
+2026-12-10 entry's CIMD note caught.
+
+Nothing here changes the standing answer: exposing this system as an
+MCP server (stdio, JSON-RPC, zero new dependency) remains the same
+cheap, high-value, not-yet-built, not-blocked candidate every prior
+check of this slice has identified - still nobody's asked for it, so
+still not built.
+
+**No code change. No dependency change.** Slice 3 (agent frameworks -
+org/budget/capacity modeling, last checked 2026-12-11) is now the
+least-recently-checked slot for the next session.
+
+Sources: [MCP 2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog), [Microsoft MCP Azure Security Guide - What's new](https://microsoft.github.io/mcp-azure-security-guide/whats-new/), [Bringing MCP 2026-07-28 to Claude](https://claude.com/blog/bringing-mcp-2026-07-28-to-claude)
+
+---
+
 ## 2026-12-15 — Slice 4 re-check: Temporal / durable execution (TWO NEW ITEMS, VERDICT UNCHANGED)
 
 Checkpoint 127's Next Steps pointed at slice 2 (MCP, last checked 2026-12-10)

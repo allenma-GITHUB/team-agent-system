@@ -490,6 +490,15 @@ class WorkflowEngine:
                 self.save()
                 return False
 
+            # Closes the same budget gate get_next_step() enforces - see
+            # _ensure_budget_reserved()'s own docstring for why this can't
+            # just trust a caller went through get_next_step() first. Checked
+            # before the executor runs, same reasoning as the depends_on
+            # check just above: a step that can't actually be funded
+            # shouldn't cost the owner department a real execution either.
+            if not self._ensure_budget_reserved(instance, step):
+                return False
+
             task_description = f"{step.name}: {step.description}" if step.description else step.name
             # Same real identifier approve_step()'s own confirm_reservation()
             # call already uses for this step's approval-gated charge - without
@@ -718,33 +727,69 @@ class WorkflowEngine:
             if instance.step_status.get(next_step.step_id) in (StepStatus.IN_PROGRESS, StepStatus.AWAITING_APPROVAL):
                 return next_step
 
-            if next_step.requires_approval and next_step.estimated_cost > 0:
-                department = next_step.budget_dept()
-                # Same disclosure task_executor_v2.py's identical
-                # ensure_allocated() call records (see its own comment):
-                # every stock template's steps name a real department today,
-                # so this is always False in practice, but a custom step
-                # naming a typo'd department would otherwise fund itself
-                # from the same silent $10,000 fallback with no way for
-                # get_department_budget() to tell.
-                self.budget_manager.ensure_allocated(
-                    department, DepartmentManager.get_monthly_budget(department),
-                    unrecognized_department=department not in DepartmentManager.get_departments())
-                reference = self._budget_reference(instance_id, next_step.step_id)
-                reserved, reason = self.budget_manager.reserve_funds(department, reference, next_step.estimated_cost)
-                if not reserved:
-                    instance.current_step = next_step.step_id
-                    instance.step_status[next_step.step_id] = StepStatus.BLOCKED
-                    instance.status = WorkflowStatus.ESCALATED
-                    instance.error = f"Step '{next_step.name}' blocked: {reason}"
-                    self.save()
-                    return None
+            if not self._ensure_budget_reserved(instance, next_step):
+                return None
 
             instance.current_step = next_step.step_id
             instance.step_status[next_step.step_id] = StepStatus.IN_PROGRESS
             self.save()
 
             return next_step
+
+    def _ensure_budget_reserved(self, instance: "WorkflowInstance", step: "WorkflowStep") -> bool:
+        """Reserve step.estimated_cost against step.budget_dept(), unless a
+        requires_approval step with no cost (nothing to reserve) or a
+        reservation already exists for it (the normal case: get_next_step()
+        already made it on the way here). Marks the step BLOCKED and the
+        instance ESCALATED, exactly as get_next_step() always has, if the
+        department can't afford it - callers get the already-established
+        False-return-means-blocked contract, not a new one.
+
+        Pulled out of get_next_step() and also called from execute_step(),
+        because execute_step()'s own two real callers (`workflow complete
+        <id> <step>` and the dashboard's "Complete Step" button) name a
+        step_id directly and never call get_next_step() first - the same
+        reason complete_step() already checks depends_on and output_schema
+        itself rather than trusting a caller went through get_next_step().
+        Confirmed live before this fix: drain a department below a gated
+        step's estimated_cost (get_next_step() correctly BLOCKs it, no
+        reservation made), then call execute_step()/approve_step() on that
+        step_id directly - the work ran, the step reached APPROVED, and
+        approve_step()'s confirm_reservation() silently "committed" a
+        reservation that was never made (commit_reservation() on an unknown
+        reference pops its 0.0 default and returns it - no error, no
+        expense logged). The department's entire estimated_cost - $15,000
+        for feature_request's budget_approval step - was never reserved or
+        spent at all; the only gate that would have caught it was the one
+        this method now applies on every path, not just the one caller
+        happened to take.
+        """
+        if not (step.requires_approval and step.estimated_cost > 0):
+            return True
+        department = step.budget_dept()
+        reference = self._budget_reference(instance.instance_id, step.step_id)
+        existing = self.budget_manager.get_budget(department)
+        if existing and reference in existing.reserved:
+            return True  # already held - don't re-reserve (or double-charge availability math)
+        # Same disclosure task_executor_v2.py's identical
+        # ensure_allocated() call records (see its own comment):
+        # every stock template's steps name a real department today,
+        # so this is always False in practice, but a custom step
+        # naming a typo'd department would otherwise fund itself
+        # from the same silent $10,000 fallback with no way for
+        # get_department_budget() to tell.
+        self.budget_manager.ensure_allocated(
+            department, DepartmentManager.get_monthly_budget(department),
+            unrecognized_department=department not in DepartmentManager.get_departments())
+        reserved, reason = self.budget_manager.reserve_funds(department, reference, step.estimated_cost)
+        if not reserved:
+            instance.current_step = step.step_id
+            instance.step_status[step.step_id] = StepStatus.BLOCKED
+            instance.status = WorkflowStatus.ESCALATED
+            instance.error = f"Step '{step.name}' blocked: {reason}"
+            self.save()
+            return False
+        return True
 
     def check_complete(self, instance_id: str) -> bool:
         """Check if workflow is complete."""

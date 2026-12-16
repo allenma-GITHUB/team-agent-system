@@ -1,3 +1,271 @@
+# Daily Progress Report - December 16, 2026
+
+## 🐛 CHECKPOINT 129: A `BLOCKED` WORKFLOW STEP'S BUDGET GATE COULD BE SKIPPED ENTIRELY BY NAMING THE STEP DIRECTLY - `BUDGET_APPROVAL` REACHED `APPROVED` WITH ENGINEERING'S $15,000 NEVER RESERVED OR SPENT
+
+### Housekeeping: local `main` had drifted from `origin/main` again, same recurring shape - nothing lost
+
+Session started with local `HEAD` detached one commit ahead of local `main`
+(`d7e8fff`, checkpoint 128's own commit). `git fetch origin` confirmed
+`origin/main` was **already** at `d7e8fff` - only the local branch pointer
+was stale, the same container-lifecycle quirk checkpoints 119/121/126/127
+already flagged. Fast-forwarded local `main` to match; nothing to re-push.
+Ran the full 111-file suite before starting new work - all green.
+
+### 🔎 Survey, not a single-file audit
+
+Every non-test `.py` file in this repo has had at least one checkpoint-level
+pass by now (checkpoint 127's own survey named eleven of them; 128 added
+`main_v2.py`). Rather than re-reading one file start to end hoping to spot
+something new, this session split the codebase into five groups
+(`budgets.py`+`departments.py`; `performance.py`+`agent_decisions.py`;
+`workflows.py`+`web_server.py`; `task_executor_v2.py` alone, the largest
+file in the repo; `tools.py`+`agent_loop.py`+`llm_provider.py`) and read
+each one specifically hunting this project's own named bug families
+(truthy-zero, fabricated confidence, silent early-return read as success,
+disclosure gaps, missing synchronization, computed-but-dropped fields),
+explicitly told what's already flagged so it isn't rediscovered. Two
+groups came back with nothing beyond what's already known or already
+flagged (`performance.py`/`agent_decisions.py`; `tools.py`/`agent_loop.py`/
+`llm_provider.py` - the latter did re-confirm `ToolRegistry`'s read-only
+invariant actually holds, which was worth checking explicitly rather than
+assuming). `task_executor_v2.py` surfaced a real, still-open gap (see Next
+Steps: the `delegate_to` tool call's own LLM-call tokens go unbilled - not
+fixed this session). `workflows.py`+`web_server.py` surfaced the defect
+below, verified independently before touching any code.
+
+### 🐛 Proven live before touching anything
+
+`get_next_step()` is the only place that ever reserves a `requires_approval`
+step's `estimated_cost` against its `budget_dept()` - if the department
+can't afford it, it sets the step `BLOCKED` and the instance `ESCALATED`
+**without making a reservation** (`workflows.py`'s old inline block, now
+`_ensure_budget_reserved()`). But `execute_step()` - the method both of
+this engine's real callers actually use when a caller names a `step_id`
+directly instead of calling `get_next_step()` first
+(`main_v2.py:629`'s `workflow complete <id> <step>`, and the dashboard's
+"Complete Step" button: a free-text `step_id` input at
+`static/dashboard.html:757-758`, wired to `/api/workflow/complete` at
+`web_server.py:379`) - never checked any of this. Its idempotency guard
+(`StepStatus.COMPLETED/APPROVED/AWAITING_APPROVAL`) does not cover
+`BLOCKED`, and nothing else in `execute_step()`/`complete_step()` requires
+a reservation to exist before moving a step to `AWAITING_APPROVAL`.
+
+Confirmed live with a direct repro before writing a line of fix: allocate
+`engineering` only $1,000, drive a real `feature_request` instance through
+`intake`/`design`/`estimation` normally via `get_next_step()`, then let
+`get_next_step()` correctly `BLOCK` `budget_approval` ($15,000, gated
+behind `approval_role="ceo"`, `budget_department="engineering"`) -
+confirmed no reservation exists (`engineering.reserved` empty). Then call
+`execute_step(instance_id, "budget_approval", executor)` directly, exactly
+as the CLI/dashboard would: it ran the step's own (cheap, `finance`-owned)
+work, moved `budget_approval` straight to `AWAITING_APPROVAL`, and
+un-escalated the instance back to `IN_PROGRESS` - all with engineering's
+$15,000 never reserved. A follow-up `approve_step(..., approved=True,
+approver_id="ceo")` then succeeded too, moving the step to `APPROVED` and
+calling `confirm_reservation()` - which popped a reference that was never
+there, returned its `0.0` default, logged nothing, and errored at nothing.
+Final state: `budget_approval` reads `APPROVED` by a real, qualifying
+approver, the workflow instance is healthy and progressing, and
+`engineering.spent` is `0.0` - the exact $15,000 gate `requires_approval`+
+`estimated_cost` exists to enforce never fired. This project's own named
+signature bug (work/approval recorded as done when the thing it protects
+never actually happened), reached through a path neither of this engine's
+two existing signature-bug fixes (checkpoint 123's rejected-step-reapproval
+guard, the "escalated status never resets" fix inside `complete_step()`
+itself) was written to close - this is the *reservation*, not the status
+transition, going unchecked. A second form reproduced too: skipping
+`get_next_step()` for this step entirely (calling `execute_step()` cold on
+a `PENDING` step whose `depends_on` are otherwise satisfied) hit the
+identical gap - the bug isn't specific to a step that was already `BLOCKED`
+once, it's that `execute_step()` never asked the reservation question at
+all.
+
+### 🔧 Fix
+
+Pulled `get_next_step()`'s inline reservation block out into
+`_ensure_budget_reserved(instance, step)` - unchanged behavior for
+`get_next_step()` itself (same `ensure_allocated()`/`reserve_funds()`
+calls, same `BLOCKED`/`ESCALATED` outcome on failure) - and call it from
+`execute_step()` too, right before the executor runs, the same place the
+existing `depends_on` check already sits for the identical reason (a step
+that can't actually proceed shouldn't cost the owner department a real
+execution either). The helper is reservation-idempotent: if a reference is
+already held (the normal case - `get_next_step()` reserved it before
+handing the step back), it returns `True` without re-reserving, so the
+fix changes nothing for a workflow driven entirely through `get_next_step()`
+as the stock CLI flow already does.
+
+This also means a step left `BLOCKED` is no longer stuck exclusively behind
+`retry_blocked_step()` (the one method written to unblock it) - calling
+`execute_step()` directly on it now re-attempts the same reservation and,
+if the department has since been topped up, actually proceeds (reserves,
+runs the work, completes for real) instead of either silently bypassing
+the gate (old behavior) or refusing forever. Validated both outcomes.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+`execute_step()` can now return `False` for a step it previously always
+ran: a `requires_approval` step with `estimated_cost > 0` whose department
+can't afford it, called directly without `get_next_step()` first. Before
+this fix, that call always executed the work and moved the step to
+`AWAITING_APPROVAL`/`COMPLETED`; now it refuses, exactly as `get_next_step()`
+already would have. Anything that could previously synthesize an "approved
+but unfunded" step can no longer do so - the only way this surfaces for a
+normal user is `workflow status`/the dashboard now correctly showing
+`budget_approval` as `blocked` instead of `awaiting_approval` for an
+underfunded department, which is the point of the fix.
+
+### 🧪 Validation
+
+New `tests/test_workflow_blocked_step_budget_bypass.py`, 6 tests: (1)
+sanity - `get_next_step()` blocks and reserves nothing; (2) `execute_step()`
+called directly on the `BLOCKED` step refuses and makes no reservation;
+(3) a follow-up `approve_step()` call still refuses (the step never left
+`BLOCKED`); (4) the same gap, reached cold - `execute_step()` on a step
+that never went through `get_next_step()` at all; (5) topping up the
+budget and calling `execute_step()` directly again now genuinely reserves,
+runs, and (on approval) commits the real $15,000 - confirming the fix
+unblocks for real rather than just refusing forever; (6) a regression
+check that a fully-affordable instance still completes end to end through
+the normal `get_next_step()` path, with the right department billed the
+right amount (`engineering` $15,000, `design` $3,000).
+
+`python3 -m py_compile workflows.py tests/test_workflow_blocked_step_budget_bypass.py`
+- clean. New file run twice back-to-back - identical output both times.
+Full `tests/test_*.py` suite - **112/112 files, twice back-to-back, zero
+failures**. Confirmed the fix is what closes it, not a test artifact: the
+exact pre-fix repro script (same drain-then-direct-call sequence) was run
+against the code before the `workflows.py` change and reproduced the bug
+precisely as described above; re-run after the fix, `execute_step()`
+correctly returned `False` and `approve_step()` correctly refused.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed every generated `data/budgets.json`/`data/workflows.json` after
+every run, per CLAUDE.md.
+
+### 🔬 Research (slice 2, MCP spec changes)
+
+Re-derived the full six-slice table rather than trusting checkpoint 128's
+single forward pointer (it was right this time: slice 2, last checked
+2026-12-10, is the genuinely oldest). Searched "Model Context Protocol MCP
+spec changelog December 2026" and "MCP specification new revision 2026" -
+**nothing newer than the 2026-07-28 revision exists**; no December 2026
+changelog entry anywhere, no new release candidate, Microsoft's MCP Azure
+Security Guide (checked 2026-11-26 per its own page) confirms the same and
+restates SEP-3398's March/September cadence (next targets 2027-03-30,
+2027-09-28). Identical verdict to every prior slice-2 check. No code
+change, no dependency change. Full detail in `RESEARCH_LOG.md`'s new
+2026-12-16 entry. Slice 3 (agent frameworks, last checked 2026-12-11) is
+now the oldest for next session.
+
+### 📝 Next Steps
+
+- **Closed this session**: `execute_step()` can no longer bypass
+  `get_next_step()`'s budget-reservation gate by naming a step_id directly
+  - both the CLI's `workflow complete` and the dashboard's "Complete Step"
+  button now get the same gate `workflow next` already enforced.
+- **New, noticed but not pursued - the strongest candidate for next
+  session**: `task_executor_v2.py`'s mid-reasoning `delegate_to` tool call
+  (the tool-loop branch returning `_DelegationRequest` around line 654)
+  fires *before* `tokens_used`/`mock_cost`/the `request_expense(category=
+  "llm_tokens", ...)` charge are computed (both after the tool loop, around
+  lines 678 and 770-804) - so a real LLM call (possibly several loop
+  iterations) that ends in the model choosing to delegate goes completely
+  unbilled, on every outcome (delegation succeeds, falls back to
+  `execute_here`, or escalates). Contrast: the *engine-decided* delegate
+  path returns before any LLM call at all, so it's correctly free - this
+  path isn't, and the existing comment there only addresses the labor
+  charge, not tokens. Not fixed this session (today's budget went to the
+  workflow gate above); flagged here with enough detail (exact line
+  numbers, the contrasting correct path, a concrete repro shape - a
+  tool-enabled stub whose first call returns `delegate_to`) that next
+  session doesn't have to re-derive it from scratch.
+- **New, noticed but not pursued - a second strong candidate, independently
+  confirmed live**: `AgentRegistry`'s `all()`/`available_agents()`/
+  `collaboration_summary()` (`agent_state.py`) and `PerformanceAnalytics`'s
+  `get_department_metrics()`/`get_system_metrics()`/`get_top_performers()`/
+  `get_recommendations()`/`generate_report()` (`performance.py`) all iterate
+  their class's shared dict (`self.agents`/`self.agent_metrics`, and - one
+  level deeper, inside `collaboration_summary()` - each individual
+  `AgentState.relationships`) **without taking `self._lock`**, the exact
+  "one shared instance, unsynchronized access from parallel department-head
+  worker threads" shape checkpoint 113 fixed for these same two classes -
+  but checkpoint 113's fix only covered *mutating* paths and the aggregate
+  reads that trigger a rollover-and-save side effect (`BudgetManager`'s
+  `organization_summary()`/etc.); these are pure reads nobody thought to
+  check, and they were missed. Confirmed live with a direct repro (2,000
+  concurrent `AgentRegistry.register()` calls alongside 8 reader threads
+  looping `all()`/`available_agents()`/`collaboration_summary()`, and
+  separately 2,000 concurrent `PerformanceAnalytics.record_task()` calls
+  against 8 readers looping `get_system_metrics()`/`get_top_performers()`/
+  `get_recommendations()`): every reader thread in both cases crashed with
+  `RuntimeError: dictionary changed size during iteration`. A third,
+  independent instance of the identical mechanism one level deeper: 3,000
+  concurrent `AgentState.update_trust_with_agent()` calls on one agent
+  (inserting into that agent's own `relationships` dict, under the
+  *delegating* `DepartmentHeadAgent`'s lock, not `AgentRegistry`'s) crashed
+  8 readers looping a bare `state.relationships.items()` the same way - so
+  fixing the outer `self.agents`/`self.agent_metrics` iteration alone would
+  still leave `collaboration_summary()` able to crash on this inner one.
+  Reachable in production the same way checkpoint 113's repro was: any
+  concurrent mix of department-head worker threads (`TaskExecutor.
+  execute_parallel()`, which drives `find_best_delegate()` ->
+  `available_agents()` and `record_task()` on every task) with either a
+  brand-new department's first task (`register()`) or a real delegation's
+  trust update (`update_trust_with_agent()`), plus anything reading a
+  report or the dashboard concurrently (`generate_report()`, `/api/report`,
+  the collaboration panel). Not fixed this session - today's one complete
+  increment was the budget-bypass gate above, and a correct fix here is
+  more than a one-line lock: `all()` specifically must stop returning the
+  live `self.agents` dict and return a copy instead (`CapacityManager.
+  snapshot()`/`departments()`/`organization_report()` in `budgets.py` are
+  its only real callers, and they iterate the result *after* the call
+  returns - locking `all()`'s own body cannot protect an iteration that
+  happens in the caller's frame after the lock has already been released),
+  while `available_agents()`/`collaboration_summary()`/the `performance.py`
+  aggregate methods only need the existing-shape "hold the lock across the
+  whole body" fix checkpoint 113 already established. Flagged here with
+  exact method names, both confirmed repros, and the specific fix shape
+  each one needs, so next session can implement and validate rather than
+  re-discover this from scratch.
+- **New, noticed but not pursued - minor, likely not worth a session on
+  its own**: `performance.py`'s `PerformanceAnalytics.load()` never reads
+  back the `"departments"`/`"system"` keys `save()` persists - traced every
+  consumer and all of them recompute `system_metrics` from `agent_metrics`
+  before reading it (`get_system_metrics()`), and `department_metrics` is
+  never written to in the first place, so this is dead weight, not a live
+  defect. Left for a future cleanup pass, not reported as a bug.
+- All standing policy-question items from checkpoints 42-128's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (by design, per checkpoint 97/98), `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note,
+  `task_executor_v2.py:570`'s dead `quality_score = 0.0` initializer,
+  whether `OrganizationDecisionMaker` should be wired up or retired, and
+  `data/tasks.lock` (checkpoint 128's new note - not yet `.gitignore`d, not
+  decided unilaterally) - unchanged, still open. The skill_level gate
+  remains the most actionable owner decision pending.
+- Next session's research slice should be slice 3 (agent frameworks, last
+  checked 2026-12-11) per the rotation - re-derive against the full
+  six-slice table before relying on this note.
+
+### Files Modified
+- `workflows.py` - `get_next_step()`'s inline budget-reservation block
+  extracted into `_ensure_budget_reserved()`, now also called from
+  `execute_step()` before the executor runs.
+- `tests/test_workflow_blocked_step_budget_bypass.py` - new, 6 tests.
+- `RESEARCH_LOG.md` - 2026-12-16 slice 2 re-check entry.
+
+---
+
 # Daily Progress Report - December 15, 2026
 
 ## 🐛 CHECKPOINT 128: `main_v2.py`'S `TASKS_FILE` HAD **NO SYNCHRONIZATION AT ALL** - 56 OF 60 CONCURRENT TASK SUBMISSIONS WERE LOST OR CRASHED
