@@ -112,6 +112,28 @@ class AgentState:
     # backlog - there is nothing to be "available until".
     availability_until: Optional[str] = None
 
+    def __post_init__(self):
+        # Guards `relationships` against the exact "shared dict mutated from
+        # one thread while another iterates it" crash checkpoint 113 fixed
+        # for AgentRegistry/PerformanceAnalytics's own save() paths, one
+        # level deeper: update_trust_with_agent() mutates THIS agent's own
+        # relationships dict directly (task_executor_v2.py calls it on
+        # self.agent_state from whichever department-head thread just
+        # finished a delegation), with no registry-level lock in scope at
+        # all, while AgentRegistry.collaboration_summary() iterates every
+        # registered agent's relationships from a completely different
+        # thread (a report request, the dashboard's collaboration panel).
+        # Confirmed live: 3,000 concurrent update_trust_with_agent() calls
+        # on one agent crashed 8 reader threads looping a bare
+        # `state.relationships.items()` with "RuntimeError: dictionary
+        # changed size during iteration" (see checkpoint 129's Next Steps
+        # and tests/test_agent_registry_reader_race.py). Not a dataclass
+        # field - asdict()/the JSON save path only walk declared fields, so
+        # a plain instance attribute set here never reaches disk and never
+        # needs a (de)serialization case of its own. RLock so a method that
+        # already holds it can safely call another that also takes it.
+        self._lock = threading.RLock()
+
     def is_available(self, task_hours: float) -> bool:
         """Check if agent has capacity for new task.
 
@@ -167,13 +189,31 @@ class AgentState:
 
     def update_trust_with_agent(self, other_agent_id: str, delta: float):
         """Update trust score with another agent (delta: -1 to +1)."""
-        if other_agent_id not in self.relationships:
-            self.relationships[other_agent_id] = RelationshipScore(other_agent_id)
+        with self._lock:
+            if other_agent_id not in self.relationships:
+                self.relationships[other_agent_id] = RelationshipScore(other_agent_id)
 
-        rel = self.relationships[other_agent_id]
-        rel.trust_score = max(0, min(1, rel.trust_score + delta))
-        rel.collaboration_count += 1
-        rel.last_collaboration = datetime.utcnow().isoformat()
+            rel = self.relationships[other_agent_id]
+            rel.trust_score = max(0, min(1, rel.trust_score + delta))
+            rel.collaboration_count += 1
+            rel.last_collaboration = datetime.utcnow().isoformat()
+
+    def relationships_snapshot(self) -> Dict[str, RelationshipScore]:
+        """A point-in-time copy of the `relationships` dict, safe for a
+        caller on another thread to iterate without racing
+        update_trust_with_agent() for the dict structure itself (see its own
+        lock comment, and __post_init__'s) - the crash this closes is
+        specifically "dictionary changed size during iteration" on
+        `relationships`. The copy is shallow: each entry is still the same
+        live RelationshipScore object update_trust_with_agent() may later
+        mutate in place (trust_score/collaboration_count/last_collaboration),
+        so a caller reading those fields after the snapshot can still see a
+        value as of a slightly later moment than the copy - an acceptable,
+        pre-existing level of staleness (no different from reading any other
+        live counter elsewhere in this codebase), not the structural crash
+        this method exists to prevent."""
+        with self._lock:
+            return dict(self.relationships)
 
     def learn_preference(self, task_type: str, affinity: float):
         """Record agent's affinity for task types (1=love, 0=neutral, -1=hate)."""
@@ -284,22 +324,51 @@ class AgentRegistry:
         agent's view of the delegate (task_executor_v2.py never calls the
         reverse). So each entry here is one agent's recorded history with
         another, not a deduplicated two-agent pair.
+
+        Two dicts are iterated here, mutated from two different kinds of
+        caller - `self.agents` itself (grown by register(), which already
+        holds `self._lock` while it does) and, one level deeper, each
+        individual state's own `relationships` (grown by
+        update_trust_with_agent(), which holds that *state's* own lock, not
+        this registry's - see AgentState.__post_init__). Both are taken:
+        `self._lock` for the outer iteration (the same "hold the lock across
+        the whole body" shape checkpoint 113 established for save()), and
+        each state's `relationships_snapshot()` for the inner one, so a
+        concurrent register() and a concurrent update_trust_with_agent() can
+        no longer crash this method the way both were confirmed to
+        (checkpoint 129).
         """
-        summary = []
-        for agent_id, state in self.agents.items():
-            for other_id, rel in state.relationships.items():
-                summary.append({
-                    "from_agent": agent_id,
-                    "to_agent": other_id,
-                    "trust_score": rel.trust_score,
-                    "collaboration_count": rel.collaboration_count,
-                    "last_collaboration": rel.last_collaboration,
-                })
-        return summary
+        with self._lock:
+            summary = []
+            for agent_id, state in self.agents.items():
+                for other_id, rel in state.relationships_snapshot().items():
+                    summary.append({
+                        "from_agent": agent_id,
+                        "to_agent": other_id,
+                        "trust_score": rel.trust_score,
+                        "collaboration_count": rel.collaboration_count,
+                        "last_collaboration": rel.last_collaboration,
+                    })
+            return summary
 
     def all(self) -> Dict[str, AgentState]:
-        """Get all agents."""
-        return self.agents
+        """Get all agents, as a snapshot copy - not the live `self.agents`
+        dict.
+
+        Every real caller (budgets.py's CapacityManager.snapshot()/
+        departments()/organization_utilization()) iterates the returned
+        dict's `.values()` *after* this call returns, in the caller's own
+        frame - a lock held only for this method's body can't protect an
+        iteration that happens once the lock has already been released.
+        Confirmed live: a reader looping `all().values()` while register()
+        inserted new agents from another thread crashed with "RuntimeError:
+        dictionary changed size during iteration" (checkpoint 129). Taking
+        the snapshot under `self._lock` is enough on its own - once copied,
+        later mutations to `self.agents` can't affect a now-independent
+        dict, so the caller needs no lock of its own to iterate it safely.
+        """
+        with self._lock:
+            return dict(self.agents)
 
     def available_agents(self, skill_required: Optional[str] = None,
                           task_hours: float = 1.0) -> List[AgentState]:
@@ -314,39 +383,51 @@ class AgentRegistry:
         never passed the real number through. The default of `1.0`
         preserves every caller that doesn't know or care about the task's
         actual size (e.g. tests/test_agent_decisions.py's demo).
-        """
-        available = [
-            state for state in self.agents.values()
-            if state.is_available(task_hours)
-        ]
 
-        if skill_required:
+        The whole body runs under `self._lock` (checkpoint 113's "hold the
+        lock across the whole body" shape, applied here for the first time)
+        - unlike all(), nothing needs to escape past this method's return
+        still referencing live registry state: the result is a fresh list
+        of AgentState *references*, but filtering/sorting it is already done
+        by the time this returns, so no further iteration of `self.agents`
+        itself happens in the caller's frame. Confirmed live before this
+        fix: the same "dictionary changed size during iteration" crash as
+        all(), triggered by the list comprehension over `self.agents.values()`
+        below racing register().
+        """
+        with self._lock:
             available = [
-                state for state in available
-                if skill_required in state.profile.expertise_areas
+                state for state in self.agents.values()
+                if state.is_available(task_hours)
             ]
 
-        # Sort by affinity for task type (if known) and then by availability.
-        #
-        # learned_preferences is only ever written keyed by an agent's own
-        # department (learn_preference(self.department, ...) in
-        # task_executor_v2.py's _run_locked()) - never by a skill tag.
-        # skill_required is a skill/expertise string like "backend", and the
-        # one real production caller (agent_decisions.py's
-        # find_best_delegate()) passes no skill_required at all, so this key
-        # was always either a skill tag that can never be a learned_preferences
-        # key, or None, which can't be a dict key either - the affinity term
-        # evaluated to the hardcoded default for every candidate, every time,
-        # silently degenerating "sort by affinity, then availability" into
-        # "sort by availability" alone. Confirmed live: a candidate with
-        # learned_preferences={"engineering": 1.0} (max real affinity for
-        # their own department's work) sorted behind a zero-affinity peer
-        # purely on lower workload. Same key-mismatch shape checkpoint 99
-        # already fixed in agent_decisions.py's rank_candidate()/decide() -
-        # keying on the agent's own department instead asks the question
-        # this factor is meant to answer (does this agent like their own
-        # kind of work), the same way those two sites now do.
-        return sorted(available, key=lambda s: (-s.learned_preferences.get(s.profile.department, 0), s.current_workload))
+            if skill_required:
+                available = [
+                    state for state in available
+                    if skill_required in state.profile.expertise_areas
+                ]
+
+            # Sort by affinity for task type (if known) and then by availability.
+            #
+            # learned_preferences is only ever written keyed by an agent's own
+            # department (learn_preference(self.department, ...) in
+            # task_executor_v2.py's _run_locked()) - never by a skill tag.
+            # skill_required is a skill/expertise string like "backend", and the
+            # one real production caller (agent_decisions.py's
+            # find_best_delegate()) passes no skill_required at all, so this key
+            # was always either a skill tag that can never be a learned_preferences
+            # key, or None, which can't be a dict key either - the affinity term
+            # evaluated to the hardcoded default for every candidate, every time,
+            # silently degenerating "sort by affinity, then availability" into
+            # "sort by availability" alone. Confirmed live: a candidate with
+            # learned_preferences={"engineering": 1.0} (max real affinity for
+            # their own department's work) sorted behind a zero-affinity peer
+            # purely on lower workload. Same key-mismatch shape checkpoint 99
+            # already fixed in agent_decisions.py's rank_candidate()/decide() -
+            # keying on the agent's own department instead asks the question
+            # this factor is meant to answer (does this agent like their own
+            # kind of work), the same way those two sites now do.
+            return sorted(available, key=lambda s: (-s.learned_preferences.get(s.profile.department, 0), s.current_workload))
 
 
 # Global registry instance

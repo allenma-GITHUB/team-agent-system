@@ -1,3 +1,240 @@
+# Daily Progress Report - December 17, 2026
+
+## 🐛 CHECKPOINT 130: `AGENTREGISTRY`/`PERFORMANCEANALYTICS` READ METHODS CRASHED WITH `RUNTIMEERROR: DICTIONARY CHANGED SIZE DURING ITERATION` UNDER THE EXACT CONCURRENT WRITES CHECKPOINT 113 ALREADY PROVED LIVE
+
+### Picked up directly from checkpoint 129's own Next Steps - no re-derivation needed
+
+Checkpoint 129 flagged two candidates for this session and left the
+priority call to whoever picked this up next: the `delegate_to` tool
+call's unbilled tokens (a billing-disclosure gap), or this one - a
+confirmed-live crash in `AgentRegistry`'s `all()`/`available_agents()`/
+`collaboration_summary()` and `PerformanceAnalytics`'s
+`get_system_metrics()`/`get_top_performers()`/`get_recommendations()`/
+`generate_report()`. Chose the crash: an unhandled `RuntimeError` reaching
+a real caller (a report request, the dashboard's collaboration panel,
+`workflow`-adjacent capacity checks in `budgets.py`'s `CapacityManager`)
+is a harder failure than a silent under-count, and checkpoint 129 had
+already done the hard part - naming the exact methods, the exact shared
+dicts, and even the fix shape each one needs - so this session's own job
+was proving it live, implementing precisely that shape, and validating
+it, not re-discovering the gap from scratch.
+
+### 🔎 Proven live before touching anything
+
+Checkpoint 113 (`tests/test_concurrent_save_file_race.py`) proved and
+fixed a *write-side* race: `AgentRegistry.save()`/`PerformanceAnalytics.
+save()` corrupting `data/*.json` when called concurrently from parallel
+department-head worker threads. That fix gave both classes an `RLock`
+covering `save()` and every method that mutates state ahead of it
+(`register()`, `record_task()`). It never touched the *read* side - any
+method that iterates `self.agents`/`self.agent_metrics` without also
+taking that lock is exposed to the mutating side regardless, because
+Python dicts raise `RuntimeError: dictionary changed size during
+iteration` the instant their size changes mid-iteration, lock or no lock
+on the writer alone.
+
+Confirmed with a direct repro before writing a line of fix (kept as
+`tests/test_agent_registry_performance_reader_race.py`'s own detailed
+docstring, condensed here): one writer thread calling `register()` 8,000
+times (bypassing `save()`'s own disk I/O via a no-op stub, to isolate this
+race from checkpoint 113's already-fixed one) alongside 8 reader threads
+in a tight loop calling `all()`/`available_agents()`/
+`collaboration_summary()`, with `sys.setswitchinterval()` lowered to
+`0.0001` to raise the GIL hand-off rate closer to what sustained
+production concurrency would eventually hit by chance. Every reader
+thread crashed with `RuntimeError: dictionary changed size during
+iteration` on the very first pass through `self.agents.values()` inside
+`available_agents()`'s list comprehension (`all()`'s own crash is
+identical, just one call removed - it hands the *same live dict* back to
+its only real callers, `budgets.py`'s `CapacityManager.snapshot()`/
+`departments()`/`earliest_relief()`, which then iterate it in their own
+frame after the lock, if any had been taken, would already be released).
+Independently reproduced the identical crash, in the identical shape, for
+`PerformanceAnalytics.get_system_metrics()`/`get_top_performers()`/
+`get_recommendations()` against concurrent `record_task()` calls.
+
+A third, genuinely separate instance one level deeper, exactly as
+checkpoint 129 flagged it: `collaboration_summary()` also iterates each
+individual `AgentState`'s own `relationships` dict, which
+`update_trust_with_agent()` mutates directly (called by whichever
+department-head thread just finished a delegation) with **no lock in
+scope at all** - not `AgentRegistry`'s, which this method never reaches
+through, and not any lock of its own, because `AgentState` didn't have
+one. Confirmed live separately: 8,000 concurrent
+`update_trust_with_agent()` calls on one agent crashed 8 reader threads
+looping `collaboration_summary()` the same way, even with the outer
+`self.agents` dict held perfectly still.
+
+### 🔧 Fix
+
+Exactly the shape checkpoint 129 scoped in advance, implemented as
+written:
+
+- **`AgentRegistry.all()`** now takes a snapshot copy (`dict(self.agents)`)
+  under `self._lock` instead of handing back the live dict. This is the
+  one method in this fix that a per-method lock alone can't protect -
+  every real caller iterates the result *after* `all()` returns, in its
+  own frame, so the lock has to buy safety for that later iteration by
+  decoupling the returned object from the live one, not just by guarding
+  this method's own body.
+- **`AgentRegistry.available_agents()`** now holds `self._lock` across its
+  whole body (filter, skill filter, sort) - the same "hold the lock across
+  the whole body" shape checkpoint 113 established for `save()`, applied
+  here to a read for the first time. Unlike `all()`, nothing needs to
+  escape the lock still referencing live state: the return value is a
+  fresh, already-fully-built list.
+- **`AgentRegistry.collaboration_summary()`** now holds `self._lock` for
+  its outer iteration over `self.agents`, *and* calls each state's new
+  `relationships_snapshot()` for the inner one.
+- **`AgentState` gained its own `threading.RLock`** (set in `__post_init__`,
+  a plain instance attribute, not a dataclass field - `asdict()`/the JSON
+  save path only ever walk declared fields, so this needed no
+  serialization case of its own). `update_trust_with_agent()` now holds it
+  for its read-modify-write into `relationships`; the new
+  `relationships_snapshot()` method holds it just long enough to return
+  `dict(self.relationships)`, a safe-to-iterate copy for any caller on
+  another thread (documented honestly: the copy is shallow, so a
+  `RelationshipScore`'s own fields can still be mutated in place by a
+  *later* `update_trust_with_agent()` call after the snapshot - the
+  structural "changed size during iteration" crash is what this closes,
+  not every last millisecond of staleness on an individual field).
+- **`PerformanceAnalytics.get_department_metrics()`/`get_system_metrics()`/
+  `get_top_performers()`** now hold `self._lock` across their whole
+  bodies, same shape as `available_agents()`.
+- **`get_recommendations()`** holds the lock from `if not self.agent_metrics`
+  through its last `self.agent_metrics`-touching loop - deliberately
+  **not** around the rollover-forfeiture section above it, which reads a
+  separate `BudgetManager` (its own, already-locked, uninvolved in this
+  dict) and would otherwise widen this method's critical section for no
+  reason.
+- **`generate_report()`'s own two direct iterations** (the bottleneck-
+  department lookup and the "Quality By Agent" bar chart) each now take
+  `self._lock` around just that line - the rest of the method already
+  goes through the now-fixed `get_system_metrics()`/`get_top_performers()`/
+  `get_recommendations()`.
+
+`budgets.py`'s `CapacityManager` needed no change at all: `snapshot()`/
+`departments()`/`earliest_relief()` already only ever call
+`self.registry.all()` and iterate its result - once `all()` itself returns
+an independent copy, every caller downstream is safe for free.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+A report request, a dashboard collaboration-panel load, or a capacity
+check that happened to land during a concurrent registration/trust-update/
+task-record could previously crash outright with an unhandled
+`RuntimeError`. It now blocks briefly on the relevant lock (the same
+brief wait checkpoint 113 already introduced on the write side) and
+returns the correct, complete result instead. Nothing changes about what
+any of these methods return when they don't race a concurrent write - the
+values, filtering, and sort order are byte-for-byte the same as before;
+only the "can an unrelated concurrent write take this call down entirely"
+answer changes, from yes to no. `AgentRegistry.all()`'s return value is
+now a snapshot copy rather than a live reference - correct for every
+existing caller, which only ever reads it, never mutates it expecting the
+mutation to reach the registry (`grep` confirmed: no caller anywhere does
+`.all()[...] = ...` or similar).
+
+### 🧪 Validation
+
+New `tests/test_agent_registry_performance_reader_race.py`, 3 tests,
+mirroring `test_concurrent_save_file_race.py`'s established shape
+(lower `sys.setswitchinterval()` for reliable reproduction, restored in a
+`finally` so it can't leak into a test file that runs after it in the same
+process): (1) `all()`/`available_agents()` survive concurrent `register()`,
+plus a direct check that `all()`'s result is a real snapshot (mutating the
+registry after taking one doesn't retroactively appear in it); (2)
+`collaboration_summary()` survives *both* concurrent `register()` and
+concurrent `update_trust_with_agent()` at once, with a correctness check
+on the result (every entry's `from_agent` matches, count matches the
+number of trust updates - not just "didn't crash"); (3)
+`PerformanceAnalytics`'s `get_system_metrics()`/`get_top_performers()`/
+`get_recommendations()` survive concurrent `record_task()`, with
+`total_tasks` checked against the real count afterward.
+
+`python3 -m py_compile agent_state.py performance.py budgets.py
+tests/test_agent_registry_performance_reader_race.py` - clean. New file
+run twice back-to-back - identical output, ~10s each run. Full
+`tests/test_*.py` suite - **113/113 files, twice back-to-back, zero
+failures**. Restored `data/agent_states.json`/`data/performance_metrics.json`
+and removed every generated `data/budgets.json`/`data/workflows.json`
+after every run, per CLAUDE.md.
+
+### 🔬 Research (slice 3, agent frameworks)
+
+Re-derived the full six-slice table; slice 3 (last checked 2026-12-11)
+confirmed genuinely oldest. Re-checked both of 12-11's candidates
+(SynthOrg - still archived/BUSL-1.1/pre-alpha; OfficeTown - `arxiv.org`
+still unreachable from this network) and found one genuinely new,
+real, well-matched candidate: **Paperclip**
+(`github.com/paperclipai/paperclip`, MIT), an org-chart-plus-budgets
+platform for AI agents with the closest budget model to this project's
+own `spent`-vs-`allocated` shape found by this slice yet (and, per its
+own README, the same "atomic task-checkout + budget enforcement" goal
+checkpoint 129/130's own work has been hardening here, arrived at
+independently). Verdict unchanged regardless: Node.js/Postgres, not
+Python, and research never licenses a dependency here either way - a
+design reference, not an adoption candidate. Full detail, including why
+its star count is recorded as unverified rather than as fact, in
+`RESEARCH_LOG.md`'s new 2026-12-17 entry. Slice 5 (OTel GenAI semconv
+stability, last checked 2026-12-12) is now the oldest for next session.
+
+### 📝 Next Steps
+
+- **Closed this session**: `AgentRegistry.all()`/`available_agents()`/
+  `collaboration_summary()` and `PerformanceAnalytics.get_system_metrics()`/
+  `get_top_performers()`/`get_recommendations()`/`generate_report()` no
+  longer crash under the exact concurrent-write load checkpoint 113 already
+  proved live for these two classes' `save()` paths - the read side is now
+  covered too, including the one-level-deeper `AgentState.relationships`
+  race collaboration_summary() alone exposed.
+- **Still open - carried forward from checkpoint 129, not touched this
+  session**: `task_executor_v2.py`'s mid-reasoning `delegate_to` tool call
+  (around line 654) fires before `tokens_used`/`mock_cost`/the
+  `request_expense(category="llm_tokens", ...)` charge are computed
+  (around lines 678 and 770-804) - a real LLM call that ends in the model
+  choosing to delegate goes completely unbilled, on every outcome. Exact
+  line numbers and the contrasting correct (engine-decided delegate) path
+  are in checkpoint 129's own Next Steps, unchanged and not re-derived
+  here - still the strongest candidate for next session.
+- All standing policy-question items from checkpoints 42-129's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (by design, per checkpoint 97/98), `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note,
+  `task_executor_v2.py:570`'s dead `quality_score = 0.0` initializer,
+  whether `OrganizationDecisionMaker` should be wired up or retired, and
+  `data/tasks.lock` (not yet `.gitignore`d, not decided unilaterally) -
+  unchanged, still open. The skill_level gate remains the most actionable
+  owner decision pending.
+- Next session's research slice should be slice 5 (OTel GenAI semconv
+  stability, last checked 2026-12-12) per the rotation - re-derive against
+  the full six-slice table before relying on this note.
+
+### Files Modified
+- `agent_state.py` - `AgentState` gained `__post_init__`'s `self._lock`
+  and `relationships_snapshot()`; `update_trust_with_agent()` now holds
+  that lock; `AgentRegistry.all()`/`available_agents()`/
+  `collaboration_summary()` now hold `self._lock` (and, for the last one,
+  each state's own lock via `relationships_snapshot()`).
+- `performance.py` - `get_department_metrics()`/`get_system_metrics()`/
+  `get_top_performers()`/`get_recommendations()` now hold `self._lock`
+  across their `agent_metrics`-touching sections; `generate_report()`'s
+  own two direct iterations do too.
+- `tests/test_agent_registry_performance_reader_race.py` - new, 3 tests.
+- `RESEARCH_LOG.md` - 2026-12-17 slice 3 re-check entry.
+
+---
+
 # Daily Progress Report - December 16, 2026
 
 ## 🐛 CHECKPOINT 129: A `BLOCKED` WORKFLOW STEP'S BUDGET GATE COULD BE SKIPPED ENTIRELY BY NAMING THE STEP DIRECTLY - `BUDGET_APPROVAL` REACHED `APPROVED` WITH ENGINEERING'S $15,000 NEVER RESERVED OR SPENT

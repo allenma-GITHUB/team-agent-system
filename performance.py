@@ -212,50 +212,66 @@ class PerformanceAnalytics:
 
     def get_department_metrics(self, department: str) -> Optional[DepartmentMetrics]:
         """Get metrics for specific department."""
-        dept_metrics = DepartmentMetrics(department=department)
-        dept_metrics.compute_from_agents(self.agent_metrics)
-        return dept_metrics if dept_metrics.agent_ids else None
+        with self._lock:
+            dept_metrics = DepartmentMetrics(department=department)
+            dept_metrics.compute_from_agents(self.agent_metrics)
+            return dept_metrics if dept_metrics.agent_ids else None
 
     def get_system_metrics(self) -> SystemMetrics:
-        """Compute system-wide metrics."""
-        if not self.agent_metrics:
+        """Compute system-wide metrics.
+
+        The whole body runs under `self._lock`, the same "hold the lock
+        across the whole body" shape checkpoint 113 established for save()/
+        record_task() - this method (and get_top_performers()/
+        get_recommendations()/generate_report()'s own direct iteration
+        below) never took it before, despite reading the exact
+        `self.agent_metrics` dict record_task() mutates mid-method (it both
+        inserts a new key on an agent's first task and appends to that
+        agent's `quality_scores` list on every task, all while holding this
+        same lock). Confirmed live: looping this method from reader threads
+        while record_task() ran concurrently from writer threads crashed
+        with "RuntimeError: dictionary changed size during iteration" on
+        `list(self.agent_metrics.values())` below (checkpoint 129).
+        """
+        with self._lock:
+            if not self.agent_metrics:
+                return self.system_metrics
+
+            agents = list(self.agent_metrics.values())
+
+            # No "> 0" filter: `agents` is non-empty (guarded above) and every
+            # entry already has at least one completed task, so a real zero
+            # average is data, not absence of data - see compute_from_agents()
+            # for the crash this used to cause (statistics.mean([]) whenever
+            # every agent's average happened to be exactly 0, e.g. all-0-hour
+            # tasks) and the silent skew it caused otherwise.
+            self.system_metrics.total_tasks = sum(a.tasks_completed for a in agents)
+            self.system_metrics.total_cost = sum(a.total_cost for a in agents)
+            self.system_metrics.avg_quality = statistics.mean([a.avg_quality for a in agents])
+            self.system_metrics.avg_turnaround_time = statistics.mean([a.avg_duration_hours for a in agents])
+            self.system_metrics.system_success_rate = statistics.mean([a.success_rate for a in agents])
+
+            # Find bottlenecks
+            slowest_agent = max(agents, key=lambda a: a.avg_duration_hours, default=None)
+            if slowest_agent:
+                self.system_metrics.bottleneck_agent = slowest_agent.agent_id
+
+            # Same "slowest wins" rule one level up. DepartmentMetrics doesn't
+            # track turnaround at all (only avg_quality/avg_cost_per_task/
+            # success_rate - see compute_from_agents()), so this groups `agents`
+            # by department directly rather than going through
+            # get_department_metrics(). Declared on SystemMetrics since the
+            # field was added but never computed here - always None regardless
+            # of real data.
+            dept_durations: Dict[str, List[float]] = {}
+            for a in agents:
+                dept_durations.setdefault(a.department, []).append(a.avg_duration_hours)
+            if dept_durations:
+                self.system_metrics.bottleneck_department = max(
+                    dept_durations, key=lambda dept: statistics.mean(dept_durations[dept])
+                )
+
             return self.system_metrics
-
-        agents = list(self.agent_metrics.values())
-
-        # No "> 0" filter: `agents` is non-empty (guarded above) and every
-        # entry already has at least one completed task, so a real zero
-        # average is data, not absence of data - see compute_from_agents()
-        # for the crash this used to cause (statistics.mean([]) whenever
-        # every agent's average happened to be exactly 0, e.g. all-0-hour
-        # tasks) and the silent skew it caused otherwise.
-        self.system_metrics.total_tasks = sum(a.tasks_completed for a in agents)
-        self.system_metrics.total_cost = sum(a.total_cost for a in agents)
-        self.system_metrics.avg_quality = statistics.mean([a.avg_quality for a in agents])
-        self.system_metrics.avg_turnaround_time = statistics.mean([a.avg_duration_hours for a in agents])
-        self.system_metrics.system_success_rate = statistics.mean([a.success_rate for a in agents])
-
-        # Find bottlenecks
-        slowest_agent = max(agents, key=lambda a: a.avg_duration_hours, default=None)
-        if slowest_agent:
-            self.system_metrics.bottleneck_agent = slowest_agent.agent_id
-
-        # Same "slowest wins" rule one level up. DepartmentMetrics doesn't
-        # track turnaround at all (only avg_quality/avg_cost_per_task/
-        # success_rate - see compute_from_agents()), so this groups `agents`
-        # by department directly rather than going through
-        # get_department_metrics(). Declared on SystemMetrics since the
-        # field was added but never computed here - always None regardless
-        # of real data.
-        dept_durations: Dict[str, List[float]] = {}
-        for a in agents:
-            dept_durations.setdefault(a.department, []).append(a.avg_duration_hours)
-        if dept_durations:
-            self.system_metrics.bottleneck_department = max(
-                dept_durations, key=lambda dept: statistics.mean(dept_durations[dept])
-            )
-
-        return self.system_metrics
 
     # Maps each supported `metric` to the AgentMetrics attribute it both
     # ranks by and reports. get_top_performers() used to derive this name
@@ -278,22 +294,26 @@ class PerformanceAnalytics:
     }
 
     def get_top_performers(self, metric: str = "quality", limit: int = 5) -> List[Tuple[str, float]]:
-        """Get top performing agents by metric."""
-        agents = list(self.agent_metrics.values())
+        """Get top performing agents by metric. Whole body under `self._lock`
+        - same reasoning as get_system_metrics()'s own lock comment; this
+        method's `list(self.agent_metrics.values())` crashed the same way
+        under concurrent record_task() calls before this fix."""
+        with self._lock:
+            agents = list(self.agent_metrics.values())
 
-        if metric == "quality":
-            ranked = sorted(agents, key=lambda a: a.avg_quality, reverse=True)
-        elif metric == "speed":
-            ranked = sorted(agents, key=lambda a: a.avg_duration_hours)
-        elif metric == "cost":
-            ranked = sorted(agents, key=lambda a: a.cost_per_task)
-        elif metric == "success":
-            ranked = sorted(agents, key=lambda a: a.success_rate, reverse=True)
-        else:
-            return []
+            if metric == "quality":
+                ranked = sorted(agents, key=lambda a: a.avg_quality, reverse=True)
+            elif metric == "speed":
+                ranked = sorted(agents, key=lambda a: a.avg_duration_hours)
+            elif metric == "cost":
+                ranked = sorted(agents, key=lambda a: a.cost_per_task)
+            elif metric == "success":
+                ranked = sorted(agents, key=lambda a: a.success_rate, reverse=True)
+            else:
+                return []
 
-        attr = self._METRIC_ATTR[metric]
-        return [(a.name, getattr(a, attr)) for a in ranked[:limit]]
+            attr = self._METRIC_ATTR[metric]
+            return [(a.name, getattr(a, attr)) for a in ranked[:limit]]
 
     def get_recommendations(self, budgets=None, rollover_forfeiture_threshold: float = 0.5) -> List[Dict[str, str]]:
         """Get AI-powered recommendations for optimization."""
@@ -330,78 +350,91 @@ class PerformanceAnalytics:
                     "action": f"Reconsider {rollover.department}'s next allocation or route more work to it",
                 })
 
-        if not self.agent_metrics:
+        # From here on, every loop reads `self.agent_metrics` (and, through
+        # get_quality_trend(), each AgentMetrics' own `quality_scores` list,
+        # mutated in place by record_task() under this same lock) - held for
+        # the rest of this method, the same "hold the lock across the whole
+        # [agent_metrics-touching part of the] body" shape checkpoint 113
+        # established and get_system_metrics()/get_top_performers() now also
+        # use. Confirmed live before this fix: these loops' repeated
+        # `self.agent_metrics.values()` iteration crashed with "RuntimeError:
+        # dictionary changed size during iteration" under concurrent
+        # record_task() calls (checkpoint 129). The rollover/budgets section
+        # above touches no agent_metrics state, so it deliberately stays
+        # outside this lock.
+        with self._lock:
+            if not self.agent_metrics:
+                return recommendations
+
+            # Check for low performers. The threshold lives in one place so the
+            # comparison and the disclosed target can never drift apart again -
+            # they used to: this fired at 0.7 but told the reader the target was
+            # 95%, a number nothing in this method ever actually checked against
+            # (confirmed live: an agent at 80% success - below the claimed 95%
+            # target, above the real 0.7 one - got no recommendation at all).
+            low_success_rate_threshold = 0.7
+            for agent in self.agent_metrics.values():
+                if agent.success_rate < low_success_rate_threshold:
+                    recommendations.append({
+                        "type": "training_needed",
+                        "agent": agent.name,
+                        "issue": f"Success rate {agent.success_rate:.0%} below target "
+                                 f"{low_success_rate_threshold:.0%}",
+                        "action": f"Provide training or mentoring for {agent.name}"
+                    })
+
+            # Check for declining quality trends. get_quality_trend() has existed
+            # on AgentMetrics since this file's early history and is exercised
+            # by nothing - not generate_report(), not this method, not any test
+            # or web consumer (confirmed: it's the only method in this module
+            # with zero callers anywhere in the codebase). It catches something
+            # avg_quality structurally cannot: avg_quality is an all-time mean,
+            # so an agent who was excellent for 20 tasks and has been sliding
+            # for their last 5 still shows a healthy average right up until the
+            # decline has already dragged it down - confirmed live with a
+            # 10-task series (4.8s dropping to ~3.0s) that averaged 3.88/5.0
+            # while get_quality_trend() already read -1.76 "declining". This is
+            # the earliest signal available, before success_rate or
+            # avg_duration_hours (the two axes already checked here and below)
+            # would ever catch the same agent.
+            for agent in self.agent_metrics.values():
+                trend, direction = agent.get_quality_trend()
+                if direction == "declining":
+                    recommendations.append({
+                        "type": "quality_decline",
+                        "agent": agent.name,
+                        "issue": f"Quality trending down ({trend:+.1f} over recent tasks, "
+                                 f"avg {agent.avg_quality:.1f}/5.0 doesn't show it yet)",
+                        "action": f"Review {agent.name}'s recent work for a cause before it shows up in the average"
+                    })
+
+            # Check for overworked agents
+            for agent in self.agent_metrics.values():
+                if agent.avg_duration_hours > 8:
+                    recommendations.append({
+                        "type": "workload_rebalance",
+                        "agent": agent.name,
+                        "issue": f"Average task duration {agent.avg_duration_hours:.1f}h exceeds capacity",
+                        "action": f"Redistribute work or expand {agent.name}'s capacity"
+                    })
+
+            # Check for bottlenecks. No "> 0" filter: self.agent_metrics is
+            # non-empty (guarded above) and every entry has at least one
+            # completed task, so a real zero average is data, not "no data"
+            # (see AgentMetrics.update()/record_task()) - filtering it out
+            # both skews this average and can crash statistics.mean() on an
+            # empty list if every agent's average happens to be exactly 0.
+            system_avg = statistics.mean([a.avg_duration_hours for a in self.agent_metrics.values()])
+            for agent in self.agent_metrics.values():
+                if agent.avg_duration_hours > system_avg * 1.5:
+                    recommendations.append({
+                        "type": "skill_gap",
+                        "agent": agent.name,
+                        "issue": f"Significantly slower than peers ({agent.avg_duration_hours:.1f}h vs {system_avg:.1f}h avg)",
+                        "action": f"Assess skill gaps and provide targeted training"
+                    })
+
             return recommendations
-
-        # Check for low performers. The threshold lives in one place so the
-        # comparison and the disclosed target can never drift apart again -
-        # they used to: this fired at 0.7 but told the reader the target was
-        # 95%, a number nothing in this method ever actually checked against
-        # (confirmed live: an agent at 80% success - below the claimed 95%
-        # target, above the real 0.7 one - got no recommendation at all).
-        low_success_rate_threshold = 0.7
-        for agent in self.agent_metrics.values():
-            if agent.success_rate < low_success_rate_threshold:
-                recommendations.append({
-                    "type": "training_needed",
-                    "agent": agent.name,
-                    "issue": f"Success rate {agent.success_rate:.0%} below target "
-                             f"{low_success_rate_threshold:.0%}",
-                    "action": f"Provide training or mentoring for {agent.name}"
-                })
-
-        # Check for declining quality trends. get_quality_trend() has existed
-        # on AgentMetrics since this file's early history and is exercised
-        # by nothing - not generate_report(), not this method, not any test
-        # or web consumer (confirmed: it's the only method in this module
-        # with zero callers anywhere in the codebase). It catches something
-        # avg_quality structurally cannot: avg_quality is an all-time mean,
-        # so an agent who was excellent for 20 tasks and has been sliding
-        # for their last 5 still shows a healthy average right up until the
-        # decline has already dragged it down - confirmed live with a
-        # 10-task series (4.8s dropping to ~3.0s) that averaged 3.88/5.0
-        # while get_quality_trend() already read -1.76 "declining". This is
-        # the earliest signal available, before success_rate or
-        # avg_duration_hours (the two axes already checked here and below)
-        # would ever catch the same agent.
-        for agent in self.agent_metrics.values():
-            trend, direction = agent.get_quality_trend()
-            if direction == "declining":
-                recommendations.append({
-                    "type": "quality_decline",
-                    "agent": agent.name,
-                    "issue": f"Quality trending down ({trend:+.1f} over recent tasks, "
-                             f"avg {agent.avg_quality:.1f}/5.0 doesn't show it yet)",
-                    "action": f"Review {agent.name}'s recent work for a cause before it shows up in the average"
-                })
-
-        # Check for overworked agents
-        for agent in self.agent_metrics.values():
-            if agent.avg_duration_hours > 8:
-                recommendations.append({
-                    "type": "workload_rebalance",
-                    "agent": agent.name,
-                    "issue": f"Average task duration {agent.avg_duration_hours:.1f}h exceeds capacity",
-                    "action": f"Redistribute work or expand {agent.name}'s capacity"
-                })
-
-        # Check for bottlenecks. No "> 0" filter: self.agent_metrics is
-        # non-empty (guarded above) and every entry has at least one
-        # completed task, so a real zero average is data, not "no data"
-        # (see AgentMetrics.update()/record_task()) - filtering it out
-        # both skews this average and can crash statistics.mean() on an
-        # empty list if every agent's average happens to be exactly 0.
-        system_avg = statistics.mean([a.avg_duration_hours for a in self.agent_metrics.values()])
-        for agent in self.agent_metrics.values():
-            if agent.avg_duration_hours > system_avg * 1.5:
-                recommendations.append({
-                    "type": "skill_gap",
-                    "agent": agent.name,
-                    "issue": f"Significantly slower than peers ({agent.avg_duration_hours:.1f}h vs {system_avg:.1f}h avg)",
-                    "action": f"Assess skill gaps and provide targeted training"
-                })
-
-        return recommendations
 
     def get_collaboration_summary(self, registry=None) -> List[Dict[str, Any]]:
         """Trust/collaboration history across all agents, ranked by how much
@@ -461,7 +494,12 @@ class PerformanceAnalytics:
             agent_hours = agent.avg_duration_hours if agent else 0.0
             report.append(f"  Bottleneck Agent: {agent_label} ({agent_hours:.1f}h avg)")
         if system.bottleneck_department:
-            dept_agents = [a for a in self.agent_metrics.values() if a.department == system.bottleneck_department]
+            # Direct `self.agent_metrics` iteration, same as the "Quality By
+            # Agent" one below - both held no lock before this fix, despite
+            # record_task() mutating this same dict from another thread
+            # under self._lock (checkpoint 129).
+            with self._lock:
+                dept_agents = [a for a in self.agent_metrics.values() if a.department == system.bottleneck_department]
             dept_hours = statistics.mean([a.avg_duration_hours for a in dept_agents]) if dept_agents else 0.0
             report.append(f"  Bottleneck Department: {system.bottleneck_department} ({dept_hours:.1f}h avg)")
 
@@ -475,7 +513,8 @@ class PerformanceAnalytics:
         # Quality by agent, as bars - the top-3 list above ranks the best,
         # this shows where *everyone* stands relative to the 5.0 ceiling
         # and to each other at a glance, not just as a column of numbers.
-        agents_by_quality = sorted(self.agent_metrics.values(), key=lambda a: a.avg_quality, reverse=True)
+        with self._lock:
+            agents_by_quality = sorted(self.agent_metrics.values(), key=lambda a: a.avg_quality, reverse=True)
         if agents_by_quality:
             report.append(f"\nQuality By Agent:")
             report.append(bar_chart([

@@ -18,6 +18,106 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-17 — Slice 3 re-check: agent frameworks — org/budget/capacity modeling (ONE REAL NEW CANDIDATE, STILL NOT ADOPTABLE)
+
+Checkpoint 129's Next Steps named slice 3 as next in rotation. Re-derived
+the full six-slice date table rather than trusting that single pointer,
+per the standing discipline: 3 (12-11) < 5 (12-12) < 6 (12-13) < 1 (12-14)
+< 4 (12-15) < 2 (12-16) - slice 3 is indeed the genuinely oldest.
+
+Standing question, unchanged since this slice's first check: has anything
+appeared that actually models an org (departments, budgets, capacity) as
+first-class data the way this project's `departments.py`/`budgets.py` do,
+rather than generic orchestration?
+
+**Both of 12-11's candidates re-checked, both unchanged:**
+- **SynthOrg** (`github.com/Aureliolo/synthorg`) - fetched the repo page
+  directly, not a search summary. Still archived ("archived by the owner
+  on Sep 3, 2026... now read-only"), still BUSL-1.1, still 11 stars/4
+  forks, README still says pre-alpha and "not yet fully working." All
+  three disqualifiers from every prior check still hold.
+- **OfficeTown** (arXiv 2610.23194) - `arxiv.org` is still unreachable
+  from this session's network (`connect_rejected, HTTP 403 - this
+  session's network settings don't allow this host`), the same block
+  every prior check of this slice hit. Stays unverified, not re-promoted
+  to "checked." Not worth proposing a network-policy change for: this is
+  a recurring low-value research read, not a task the work in front of
+  this session is actually blocked on (see `get_environment`'s own
+  "a hunch is not a need" standard) - a WebSearch summary did surface the
+  paper's abstract (a generative simulation framework where tasks arise
+  from continuing organizational work, 406 tasks/4,836 eval criteria
+  across 23 simulated orgs, used for SFT/distillation data rather than as
+  a resource-modeling engine an application would run against) but that's
+  not the same as reading the primary source, so it isn't promoted to a
+  verified finding here either.
+
+**One genuinely new candidate, found and verified from the primary
+source (not a search summary): Paperclip** (`github.com/paperclipai/paperclip`).
+Fetched both the GitHub repo page and the raw `README.md` directly.
+Real, current, and - unlike every prior candidate this slice has
+surfaced - an actual close match to the standing question:
+
+- **License: MIT**, confirmed in the README's own badge and footer
+  ("MIT (c) 2026 Paperclip Labs, Inc.") as well as the repo's license
+  file link - no source-available trap here.
+- **Org chart as first-class data**: "Hierarchies, roles, reporting
+  lines. Your agents have a boss, a title, and a job description."
+  Delegation flows up and down the org chart; permissions and governance
+  are scoped to it.
+- **Budgets as first-class data, closer to this project's own shape than
+  anything found before**: company-, agent-, and project-level budgets
+  with warning thresholds and hard stops, enforced against *recorded
+  spend* (their README's own words) rather than a static allocation -
+  the same spent-vs-allocated distinction `budgets.py`'s `Budget` dataclass
+  encodes. Their README explicitly calls out that "task checkout and
+  budget enforcement are atomic" as a design goal - the same shape this
+  very session's checkpoint 129/130 work (budget-reservation-bypass,
+  then the unsynchronized-reader race) has been hardening here, independently
+  arrived at.
+- **Capacity: a weaker match than org/budget.** No department-level
+  workload/utilization concept (this project's `CapacityManager`'s whole
+  reason to exist) - the closest analog is a "DB-backed wakeup queue with
+  coalescing, budget checks, workspace resolution" for individual agents,
+  which is concurrency/scheduling infrastructure, not a department-level
+  capacity metric.
+- **Maturity**: no explicit alpha/beta/GA label in the README, but several
+  named features (Databases & Records, Agent Chat, some chat/email
+  connectors) are marked "Experimental," and the roadmap lists some items
+  (e.g. Cloud deployments) as partial or not started. Launched 2026-03-02
+  per a secondary source (not independently verified here); a Node.js
+  server + React UI + embedded/external Postgres stack, not a pure-Python
+  library - a different *kind* of artifact than this project's own
+  standard-library-only CLI, which matters more than usual here since this
+  slice's whole question is about a resource-modeling *library* this
+  project's Python code could learn from or import the ideas of, not an
+  install-and-run product.
+- **Star count deliberately not quoted as a finding.** A GitHub-page fetch
+  reported a six-figure star count for a project three months past its
+  claimed March 2026 launch - implausible on its face for this category of
+  tool, and exactly the kind of figure this log's own rule ("judge
+  maintenance by last commit, not stars") exists to keep from mattering
+  anyway. Recorded as unverified rather than repeated as fact.
+
+**Verdict: a real, well-matched design reference, not a dependency
+candidate - same standing answer as ever, now backed by better evidence.**
+Nothing here overturns the zero-dependency constraint (a project decision,
+not something a good-looking library gets to overturn - this log's own
+rule) and nothing here is Python, so it was never going to be imported
+regardless of license. Worth noting for design inspiration only: its
+"enforce against recorded spend, atomically with task checkout" framing
+for budgets lines up with the exact reservation-vs-spend distinction this
+project's own `budgets.py`/`workflows.py` already encode (and that
+checkpoint 129 just hardened), which is a point of convergent validation
+for this project's existing design, not a reason to change it.
+
+**No code change. No dependency change.** Slice 5 (OTel GenAI semconv
+stability, last checked 2026-12-12) is now the least-recently-checked slot
+for the next session.
+
+Sources: [SynthOrg (github.com/Aureliolo/synthorg)](https://github.com/Aureliolo/synthorg), [OfficeTown paper (arxiv.org/abs/2610.23194)](https://arxiv.org/abs/2610.23194), [Paperclip (github.com/paperclipai/paperclip)](https://github.com/paperclipai/paperclip), [Paperclip README (raw)](https://raw.githubusercontent.com/paperclipai/paperclip/master/README.md)
+
+---
+
 ## 2026-12-16 — Slice 2 re-check: MCP spec changes (NOTHING CHANGED)
 
 Checkpoint 128's Next Steps named slice 2 as next in rotation (last
