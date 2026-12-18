@@ -1,3 +1,218 @@
+# Daily Progress Report - December 18, 2026
+
+## 🐛 CHECKPOINT 131: A MID-REASONING `DELEGATE_TO` CALL LEFT ITS DEPARTMENT'S REAL TOKEN SPEND COMPLETELY UNBILLED - CARRIED FORWARD FROM CHECKPOINTS 129 AND 130
+
+### Housekeeping: local HEAD was detached again, same recurring shape
+
+Session started with local `HEAD` detached one commit ahead of where local
+`main` pointed. `git fetch origin` confirmed `origin/main` was already at
+`234fd9d` (checkpoint 130's own commit) - only the local branch pointer was
+stale, the same container-lifecycle quirk checkpoints 119/121/126/127/129
+already flagged. Fast-forwarded local `main` to match; nothing to re-push.
+
+### Picked up directly from checkpoint 129's Next Steps, re-confirmed by 130 - no re-derivation needed
+
+Checkpoint 129 named this exact gap and scoped its fix shape in advance;
+checkpoint 130 chose a different candidate (the reader-side race) and
+explicitly carried this one forward, unchanged, as "still the strongest
+candidate for next session." This session picked it up rather than
+re-auditing the codebase from scratch.
+
+### 🔎 Proven live before touching anything
+
+`task_executor_v2.py`'s `_run_locked()` lets an agent decide to delegate
+mid-reasoning by calling the `delegate_to` tool, rather than delegation
+only ever being inferred upstream before any LLM call runs. By the time
+that tool call is seen, `run_agent_loop()` has already executed - a real
+LLM call, with a real `run.tokens_estimate` token count - and the method
+returns a `_DelegationRequest` immediately (around what was line 654),
+well before the `mock_cost = tokens_used * 0.00001` /
+`request_expense(category="llm_tokens", ...)` charge further down the
+same method (around lines 771-804). `tokens_used` itself was not even
+assigned from `run.tokens_estimate` yet at that point - it was still its
+`0` default - so there was no path by which this branch could have billed
+the real spend even if it had tried.
+
+Confirmed live with a repro built on the same fake-provider pattern
+`tests/test_delegate_to_tool.py` already established (kept, expanded,
+as this session's own new test file - see below): a provider that spent
+4,000 tokens reasoning before calling `delegate_to`, then (once the tool
+loop's own normal continuation ran it one more turn - `delegate_to` is
+executed like any other tool, and "treat this as a hand-off" is decided
+only after `run_agent_loop()` returns) 5 more tokens answering, for an
+honest total of 4,005. Before this fix: `support`'s (the delegator's)
+`budgets.expense_breakdown()` showed `{'labor': 630.0}` - no `llm_tokens`
+key at all, i.e. exactly `0.0` billed for 4,005 real tokens. The labor
+charge was correct and unaffected (it's priced *before* the LLM call runs,
+on `estimated_hours`, and was never in question) - only the real,
+already-incurred token cost vanished.
+
+### 🔧 Fix
+
+Extracted the charge-and-emit logic (`mock_cost` computation,
+`request_expense(category="llm_tokens", ...)`, the `token_budget_check`
+trace event, and the honest-failure bookkeeping if the budget can't cover
+it) out of the bottom of `_run_locked()` into a new
+`DepartmentHeadAgent._charge_token_cost(tokens_used, provider_used,
+task_id)` helper, with no behavior change at its original call site - same
+inputs, same `ExpenseRecord`, same emitted event, same returned
+`(mock_cost, token_cost_charged, token_budget_note)` tuple the normal
+completed/escalated return dicts already read. The `delegate_to`
+early-return branch now calls this same helper, with `run.tokens_estimate`
+/ `run.provider` (both already on hand from the `run_agent_loop()` call a
+few lines above it - no new state needed), right before releasing
+workload and returning the `_DelegationRequest`. One method, one source of
+truth for "what does this department actually owe for the tokens this
+call spent" - the normal path and the delegate_to path can no longer drift
+apart on this the way they just had.
+
+Deliberately NOT changed: the labor charge (`estimated_hours *
+cost_per_hour`), which already fires before the LLM call runs and was
+never part of this gap; and the delegate's own, separately-billed token
+spend once it receives the task, which `_dispatch_delegation()` already
+charges correctly via the delegate's own `run()` call - this fix only
+closes the delegator's side.
+
+### Behavior change: yes, named here per CLAUDE.md
+
+A task that ends in a mid-reasoning hand-off now draws down its
+originating department's budget for the real tokens that reasoning spent,
+in addition to the labor charge it already paid. Previously that token
+cost was computed nowhere reachable from this branch and simply
+discarded - a department could delegate work away for free, token-cost-
+wise, no matter how many tokens its own agent spent getting to that
+decision. Nothing changes about delegation's own mechanics (who it goes
+to, cycle/depth limits, the labor charge, trust updates) or about any
+non-delegation task's billing - `test_token_budget_charge.py`'s four
+existing tests (the normal path this refactor had to leave byte-for-byte
+identical) still pass unchanged.
+
+### Left open, deliberately: delegator-side token spend has no visible field on the final result
+
+The delegator's real token cost is now correctly *charged* (verifiable in
+`budgets.expense_breakdown()`/`recent_expenses()`), but - unlike the
+normal completed/escalated path's `tokens_used`/`token_cost`/
+`token_cost_charged` fields - nothing on the eventual result dict a
+top-level caller sees surfaces what the *delegator* spent; `_DelegationRequest`
+(by its own docstring, "never leaves this module") and
+`_dispatch_delegation()`'s result-merging only ever carry the delegate's
+own `tokens_used`/etc. forward. This is a visibility gap, not a billing
+one - the money is accounted for correctly either way - and was left open
+this session rather than folded in, because surfacing it means deciding
+where a chain of N delegators' token costs should live on one result dict
+(a policy/shape question, not just a bugfix) and this session's budget was
+spent proving and closing the billing gap itself. Documented here and at
+the call site so it isn't rediscovered from scratch; unblocking it means
+deciding whether `_DelegationRequest` should start carrying a token-cost
+field for `_dispatch_delegation()` to fold into the delegate's own result
+under its own key (the same `setdefault`, don't-clobber-the-inner-frame
+shape that section already uses for `delegated_from`/`delegation_chain`).
+
+### 🧪 Validation
+
+New `tests/test_delegate_to_token_billing.py` (2 tests): (1) the
+delegator's department is charged `expected_tokens * 0.00001` in the
+`llm_tokens` category for the exact token count its own LLM call spent
+(both turns, including the one after `delegate_to` was called but before
+the hand-off was recognized), with the delegate's own, separately-billed
+spend checked as unaffected and un-conflated; (2) a zero-token
+`delegate_to` call logs no noise `llm_tokens` expense, mirroring the
+normal path's own rule. Needed its own data-file cleanup between runs
+(not just the `AgentState.metrics` reset other tests use) because
+`BudgetManager.allocate()` resets a budget's `spent` but not its
+persisted `expense_log` history, which `expense_breakdown()` sums across
+unconditionally - without clearing stale files between the back-to-back
+runs, the second pass double-counted and failed on its own exact-value
+assertion, which is exactly the kind of thing this discipline exists to
+catch rather than paper over.
+
+`python3 -m py_compile task_executor_v2.py
+tests/test_delegate_to_token_billing.py` - clean. New file run twice
+back-to-back - identical output both times. Full `tests/test_*.py` suite -
+**114/114 files, twice back-to-back, zero failures**, including the
+existing `tests/test_delegate_to_tool.py` (6 tests, unaffected) and
+`tests/test_token_budget_charge.py` (4 tests, the normal path this
+refactor had to leave unchanged). Exercised live through the real CLI in
+an isolated temp directory (`config.json` copied in, `PYTHONPATH` set to
+the repo) with `submit`/`process` on an ordinary non-delegating task -
+completed cleanly, `token_budget_check` trace event present with the
+correct cost, confirming this refactor didn't disturb the common path.
+Restored `data/agent_states.json`/`data/performance_metrics.json` and
+removed every generated `data/budgets.json`/`data/workflows.json` after
+every run, per CLAUDE.md.
+
+### 🔬 Research (slice 5, observability - OTel GenAI semconv)
+
+Per the rotation (checkpoint 130 named slice 5, last checked 2026-12-12,
+as the next-oldest), checked the current stability status. **Finding:
+still Development, not Stable - same standing answer, one structural
+change worth recording.** A `WebSearch` across several 2026 sources
+(through September) agreed: the GenAI semantic conventions remain at
+Development status; attribute names can still change; no public
+stabilization timeline has been announced. The one change since the
+2026-12-12 check: the conventions moved out of the core
+`open-telemetry/semantic-conventions` repo into a dedicated
+`open-telemetry/semantic-conventions-genai` repo (one source dates this to
+semconv v1.42.0, 2026-06-12). Fetched that dedicated repo's page directly
+(not a search summary) to verify it exists and confirm its own stated
+versioning scheme - its README points callers at
+`https://opentelemetry.io/schemas/semconv-genai-dev/X.Y.Z-dev` as the
+schema URL, with the literal `-dev` segment - consistent with "still not
+stable" but the repo page itself stops short of stating a stability label
+in so many words, so that word is this entry's own synthesis of the
+`-dev` schema URL and the WebSearch sources, not a directly quoted claim.
+No stable release is visible on the repo page. **No code change** - this
+project has zero OTel instrumentation today, so this remains a watch item,
+not an action item, until that changes. Slice 6 (security advisories,
+last checked 2026-12-13) is now the oldest for next session.
+
+### 📝 Next Steps
+
+- **Closed this session**: a `delegate_to` hand-off now bills its
+  delegating department for the real tokens that reasoning spent, via a
+  new shared `_charge_token_cost()` helper also used by the pre-existing
+  normal path - closing the exact gap checkpoint 129 named and checkpoint
+  130 carried forward unchanged.
+- **New, left open this session**: the delegator's own token spend, while
+  now correctly charged, has no field on the final result dict a caller
+  sees - `_DelegationRequest`/`_dispatch_delegation()`'s result-merging
+  only ever carry the delegate's figures forward. Unblocking it means
+  deciding how a chain of delegators' individual token costs should be
+  represented on one result (a shape/policy question - see this
+  checkpoint's own "Left open" section above for the concrete options).
+- All standing policy-question items from checkpoints 42-130's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (by design, per checkpoint 97/98), `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note,
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer, whether
+  `OrganizationDecisionMaker` should be wired up or retired, and
+  `data/tasks.lock` (not yet `.gitignore`d, not decided unilaterally) -
+  unchanged, still open. The skill_level gate remains the most actionable
+  owner decision pending.
+- Next session's research slice should be slice 6 (security advisories,
+  last checked 2026-12-13) per the rotation - re-derive against the full
+  six-slice table before relying on this note.
+
+### Files Modified
+- `task_executor_v2.py` - new `DepartmentHeadAgent._charge_token_cost()`
+  helper; the `delegate_to` early-return branch now calls it before
+  returning; the normal path's bottom section now calls the same helper
+  instead of duplicating the charge logic inline.
+- `tests/test_delegate_to_token_billing.py` - new, 2 tests.
+- `RESEARCH_LOG.md` - 2026-12-18 slice 5 re-check entry.
+
+---
+
 # Daily Progress Report - December 17, 2026
 
 ## 🐛 CHECKPOINT 130: `AGENTREGISTRY`/`PERFORMANCEANALYTICS` READ METHODS CRASHED WITH `RUNTIMEERROR: DICTIONARY CHANGED SIZE DURING ITERATION` UNDER THE EXACT CONCURRENT WRITES CHECKPOINT 113 ALREADY PROVED LIVE

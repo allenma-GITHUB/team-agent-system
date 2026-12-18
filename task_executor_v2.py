@@ -467,6 +467,57 @@ class DepartmentHeadAgent(BaseAgent):
             scaled = baseline - (baseline - low) * ((0.5 - utilization) / 0.5)
         return max(low, min(high, round(scaled)))
 
+    def _charge_token_cost(self, tokens_used: int, provider_used: str,
+                           task_id: Optional[str]):
+        """Bill this department's budget for real LLM token spend, after the
+        call that incurred it has already happened. Shared by every path
+        through _run_locked() that reaches a real LLM call and then returns
+        - the normal completed/escalated path below, and the mid-reasoning
+        delegate_to early-return above it - because both paths spend real
+        tokens before they know how the task will end, and neither is an
+        estimate to gate on the way the labor charge is: the work already
+        happened and cannot be undone if this fails.
+
+        Extracted so the delegate_to path (see _run_locked()'s own comment
+        on it) cannot silently skip this the way it did before this fix:
+        that branch returns a _DelegationRequest before the bottom of this
+        method ever ran, so the charge below - mock_cost computed from
+        tokens_used, logged under category="llm_tokens" - never fired for
+        it. Confirmed live: a provider that spent 4,000 tokens reasoning
+        before calling delegate_to left the delegator's department
+        expense_breakdown()["llm_tokens"] at 0.0, with only the (already
+        correct, already charged) labor cost on record - the real token
+        spend was computed nowhere this call could reach and simply
+        vanished. Skipped for a zero-token call (no LLM, or a provider that
+        reported no tokens) rather than logging a $0.00 expense on every
+        task.
+
+        Returns (mock_cost, token_cost_charged, token_budget_note) for the
+        caller's own return dict - token_budget_note stays None unless the
+        charge was declined, matching every other optional field's
+        absence-means-never-computed convention in this module.
+        """
+        mock_cost = tokens_used * 0.00001
+        token_cost_charged = True
+        token_budget_note = None
+        if mock_cost > 0:
+            token_cost_charged, token_budget_reason = self.budget_manager.request_expense(
+                department=self.department, amount=mock_cost, category="llm_tokens",
+                description=f"{tokens_used} tokens via {provider_used}",
+                task_id=task_id, agent_id=self.agent_id,
+            )
+            if not token_cost_charged:
+                # Can't refuse or undo work already done - the same
+                # attempt-really-happened accounting the labor charge uses
+                # elsewhere in this method. Recorded honestly instead of
+                # silently dropped a second time.
+                token_budget_note = token_budget_reason
+        self._emit("token_budget_check", {
+            "tokens": tokens_used, "cost": mock_cost, "charged": token_cost_charged,
+            "note": token_budget_note,
+        })
+        return mock_cost, token_cost_charged, token_budget_note
+
     def _run_locked(self, task: str, estimated_hours: float = 1.0,
                     chain: tuple = (), allow_delegation: bool = True,
                     task_id: Optional[str] = None, **kwargs) -> Dict[str, Any]:
@@ -649,6 +700,19 @@ class DepartmentHeadAgent(BaseAgent):
                         # uses. No performance/analytics are recorded here,
                         # matching the decision-engine delegate path: this
                         # agent didn't do the task, so it isn't scored on it.
+                        #
+                        # The TOKEN cost of that same reasoning was, until
+                        # this fix, never billed at all: run_agent_loop()
+                        # already happened by this point and really did spend
+                        # run.tokens_estimate tokens, but this branch returned
+                        # before reaching the mock_cost/request_expense charge
+                        # further down this method - the exact "a real LLM
+                        # call that ends in delegation goes completely unbilled"
+                        # gap checkpoint 129 found and 130 carried forward.
+                        # Charged here via the same helper the normal path
+                        # uses below, so this department pays for tokens it
+                        # actually spent regardless of how the call ends.
+                        self._charge_token_cost(run.tokens_estimate, run.provider, task_id)
                         self.agent_state.remove_task(estimated_hours)
                         self.agent_state_registry.save()
                         return _DelegationRequest(
@@ -768,40 +832,15 @@ class DepartmentHeadAgent(BaseAgent):
                 analysis = "(none: the LLM call failed before producing output)"
 
         duration = time.time() - start  # wall-clock time of this call - near-instant for a mock LLM
-        mock_cost = tokens_used * 0.00001
 
         # The budget charge above (labor: estimated_hours * cost_per_hour) is
-        # priced BEFORE the LLM call runs and never hears about mock_cost,
-        # which only becomes known after the call returns - so real token
-        # spend was computed, fed into agent_state.record_performance() and
-        # analytics.record_task() below, and then discarded rather than ever
-        # reaching the department's actual budget. Confirmed live: a
-        # 124-token completed task left budget.spent exactly equal to the
-        # labor charge, $0.00124 short of what was actually spent.
-        #
-        # Charged here, separately from the labor charge and after the fact
-        # (this is real, already-incurred cost, not an estimate to gate on -
-        # the work already happened and cannot be undone if this fails).
-        # Skipped for a zero-token run (no LLM, or a provider that reported
-        # no tokens) rather than logging a $0.00 expense on every task.
-        token_cost_charged = True
-        token_budget_note = None
-        if mock_cost > 0:
-            token_cost_charged, token_budget_reason = self.budget_manager.request_expense(
-                department=self.department, amount=mock_cost, category="llm_tokens",
-                description=f"{tokens_used} tokens via {provider_used}",
-                task_id=task_id, agent_id=self.agent_id,
-            )
-            if not token_cost_charged:
-                # Can't refuse or undo work already done - the same
-                # attempt-really-happened accounting the labor charge uses
-                # elsewhere in this method. Recorded honestly instead of
-                # silently dropped a second time.
-                token_budget_note = token_budget_reason
-        self._emit("token_budget_check", {
-            "tokens": tokens_used, "cost": mock_cost, "charged": token_cost_charged,
-            "note": token_budget_note,
-        })
+        # priced BEFORE the LLM call runs and never hears about the real
+        # token cost, which only becomes known after the call returns - see
+        # _charge_token_cost()'s own docstring for the confirmed-live repro
+        # and why this is charged separately, after the fact, rather than
+        # folded into that earlier estimate.
+        mock_cost, token_cost_charged, token_budget_note = self._charge_token_cost(
+            tokens_used, provider_used, task_id)
 
         # Metrics track effort in business hours (the same estimated_hours the
         # budget check above priced this task at), not wall-clock duration.

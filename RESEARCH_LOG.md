@@ -18,6 +18,65 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-18 — Slice 5 re-check: OTel GenAI semantic conventions (STILL DEVELOPMENT, ONE STRUCTURAL CHANGE)
+
+Checkpoint 130's Next Steps named slice 5 as next in rotation (last
+checked 2026-12-12). Re-derived the full six-slice date table rather than
+trusting that single forward pointer: 5 (12-12) < 6 (12-13) < 1 (12-14) <
+4 (12-15) < 2 (12-16) < 3 (12-17) - slice 5 is indeed the genuinely
+oldest.
+
+**Standing question, unchanged since this slice's first check:** are the
+GenAI semantic conventions (span/attribute names for LLM calls, tool use,
+token counts) stable enough that this project could adopt them as its own
+tracing vocabulary (today it emits its own ad hoc event names via
+`_emit()` - `token_budget_check`, `llm_response`, etc.) without betting on
+names that are still moving?
+
+**Finding: still Development status, not Stable.** A `WebSearch` across
+several 2026 sources (through September) agreed on this: the spec pages
+list the GenAI span conventions as Development; attribute names can still
+change (dual-emission via `OTEL_SEMCONV_STABILITY_OPT_IN` is OTel's own
+recommended transition strategy for exactly this reason); no public
+stabilization timeline has been announced as of the most recent source
+found (May 2026).
+
+**One structural change since 2026-12-12, verified from the primary
+source, not a search summary:** the conventions moved out of the core
+`open-telemetry/semantic-conventions` repo into a dedicated
+`open-telemetry/semantic-conventions-genai` repo - one secondary source
+dates this to semconv v1.42.0 on 2026-06-12. Fetched
+`github.com/open-telemetry/semantic-conventions-genai` directly to
+confirm it exists and is real, not merely reported. Its own README states
+the versioning scheme: telemetry following release `vX.Y.Z` should use
+schema URL `https://opentelemetry.io/schemas/semconv-genai-dev/X.Y.Z-dev`
+- note the literal `-dev` segment - and that until `opentelemetry.io`
+serves that manifest, users load the registry in Weaver from the matching
+GitHub release's `manifest-dev.yaml` asset. The page itself did not state
+a stability label in so many words (no release list or CHANGELOG content
+was visible in the fetched page), so "still not stable" here is this
+entry's own synthesis of the `-dev` schema URL plus the WebSearch
+sources' explicit "Development" claims, not a directly quoted statement
+from the repo page - flagged honestly rather than overstated as verified.
+
+**Verdict: unchanged, still a watch item, not an action item.** This
+project has zero OpenTelemetry instrumentation today and the
+zero-dependency constraint means adopting OTel's SDK is out of scope
+regardless of this slice's finding either way - but *naming conventions*
+(what to call a span/attribute if this project ever did emit OTel-shaped
+traces, or just as a vocabulary check against its own `_emit()` event
+names) is the thing this slice actually tracks, and attribute names that
+can still change are not something to copy into this project's own
+naming yet.
+
+**No code change. No dependency change.** Slice 6 (security advisories,
+last checked 2026-12-13) is now the least-recently-checked slot for the
+next session.
+
+Sources: [OpenTelemetry GenAI semantic conventions status (dev.to, 2026)](https://dev.to/azena-ai/opentelemetrys-genai-semantic-conventions-are-not-stable-yet-heres-what-actually-shipped-in-2026-3mke), [GenAI spans spec](https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/), [semantic-conventions-genai repo](https://github.com/open-telemetry/semantic-conventions-genai)
+
+---
+
 ## 2026-12-17 — Slice 3 re-check: agent frameworks — org/budget/capacity modeling (ONE REAL NEW CANDIDATE, STILL NOT ADOPTABLE)
 
 Checkpoint 129's Next Steps named slice 3 as next in rotation. Re-derived
