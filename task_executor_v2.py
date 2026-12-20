@@ -46,6 +46,24 @@ class _DelegationRequest:
     # stays None there, same "absence means never computed" rule every
     # other optional result field in this module follows.
     confidence: Optional[float] = None
+    # The delegator's own real LLM token spend incurred BEFORE this
+    # hand-off was decided - the gap checkpoint 131 proved and charged but
+    # left with no visible field on the final result. Populated only by
+    # the mid-reasoning delegate_to tool path below (run_agent_loop() has
+    # already spent real tokens by the time that branch sees delegate_to
+    # was called, and _charge_token_cost() already billed them). The
+    # should_execute()-driven delegate path above it returns BEFORE any
+    # LLM call runs - see its own comment - so it has nothing to report
+    # and leaves these at their zero/None defaults. Mirrors the normal
+    # completed/escalated return dict's own tokens_used/token_cost/
+    # token_cost_charged/token_budget_note fields (_charge_token_cost())
+    # so _dispatch_delegation() can fold the identical shape into its own
+    # result instead of inventing a new one.
+    tokens_used: int = 0
+    token_cost: float = 0.0
+    token_cost_charged: Optional[bool] = None
+    token_budget_note: Optional[str] = None
+    provider_used: Optional[str] = None
 
 
 class DepartmentHeadAgent(BaseAgent):
@@ -400,6 +418,32 @@ class DepartmentHeadAgent(BaseAgent):
         )
         self.agent_state.update_trust_with_agent(target_id, 0.1 if delegation_succeeded else -0.1)
 
+        # This delegator's own real token spend, if the delegate_to tool
+        # path is what handed this off (see _DelegationRequest's own
+        # comment - the should_execute() delegate path never reaches this
+        # with anything to report). Unlike delegated_from/delegation_chain
+        # just below, where only the innermost frame's view is correct and
+        # an outer frame's setdefault must be a no-op, money already spent
+        # by EVERY delegator in a multi-hop chain is real and must not be
+        # dropped - an outer frame's plain setdefault would silently lose
+        # an inner frame's entry, which is exactly the kind of
+        # already-charged spend going invisible checkpoint 131 closed on
+        # the billing side and this closes on the reporting side. So this
+        # is a list, built with insert(0, ...) rather than append(): each
+        # frame discovers its own entry on the way back UP the call stack
+        # (innermost delegator's entry lands first), but inserting at the
+        # front keeps the list in the same outermost-first chronological
+        # order delegation_chain already uses.
+        if request.tokens_used:
+            result.setdefault("delegator_token_costs", []).insert(0, {
+                "agent_id": self.agent_id,
+                "tokens_used": request.tokens_used,
+                "token_cost": request.token_cost,
+                "token_cost_charged": request.token_cost_charged,
+                "token_budget_note": request.token_budget_note,
+                "provider": request.provider_used,
+            })
+
         # The delegate's own result stands as the record of who did the work;
         # these fields record that a hand-off happened and who made it.
         #
@@ -712,12 +756,18 @@ class DepartmentHeadAgent(BaseAgent):
                         # Charged here via the same helper the normal path
                         # uses below, so this department pays for tokens it
                         # actually spent regardless of how the call ends.
-                        self._charge_token_cost(run.tokens_estimate, run.provider, task_id)
+                        mock_cost, token_cost_charged, token_budget_note = self._charge_token_cost(
+                            run.tokens_estimate, run.provider, task_id)
                         self.agent_state.remove_task(estimated_hours)
                         self.agent_state_registry.save()
                         return _DelegationRequest(
                             agent_id=f"{target_department}_head",
                             reasoning=f"Agent requested hand-off via delegate_to tool: {reason}",
+                            tokens_used=run.tokens_estimate,
+                            token_cost=mock_cost,
+                            token_cost_charged=token_cost_charged,
+                            token_budget_note=token_budget_note,
+                            provider_used=run.provider,
                         )
 
                     # run.final_content can legitimately be "" on a

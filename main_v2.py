@@ -399,6 +399,21 @@ def show_task(task_id: str):
             print(f"  Delegation Reasoning: {result['delegation_reasoning']}")
         if result.get('delegation_confidence') is not None:
             print(f"  Delegation Confidence: {result['delegation_confidence']:.0%}")
+        # Each delegator's OWN token spend before it handed the task off -
+        # a mid-reasoning delegate_to call, unlike the should_execute()-driven
+        # delegate path, really does spend tokens first (see
+        # task_executor_v2.py's _DelegationRequest). Already correctly
+        # charged either way (budget_manager.expense_breakdown() never
+        # missed it); only this CLI view and the result dict itself had no
+        # way to show it, same gap checkpoint 131 closed on the billing
+        # side and left open here. Listed outermost-first, same order as
+        # Delegation Chain above - a chain with more than one delegate_to
+        # hop gets one line per delegator, not just the last one.
+        for entry in result.get('delegator_token_costs', []):
+            note = ("" if entry.get('token_cost_charged', True)
+                    else f" [NOT CHARGED: {entry.get('token_budget_note')}]")
+            print(f"  Delegator Token Spend ({entry['agent_id']}): "
+                  f"{entry['tokens_used']} (${entry.get('token_cost', 0):.5f}){note}")
         if result.get('delegation_declined'):
             print(f"  Delegation Declined: {result['delegation_declined']} "
                   f"(intended: {result.get('intended_delegate', 'unknown')})")

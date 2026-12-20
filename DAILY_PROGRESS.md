@@ -1,3 +1,177 @@
+# Daily Progress Report - December 20, 2026
+
+## 🐛 CHECKPOINT 132: A DELEGATOR'S REAL, ALREADY-CHARGED TOKEN SPEND HAD NO FIELD ON THE RESULT A CALLER COULD SEE - THE VISIBILITY HALF OF CHECKPOINT 131 LEFT OPEN
+
+### Picked up directly from checkpoint 131's own Next Steps - no re-derivation needed
+
+Checkpoint 131 closed the billing gap (a mid-reasoning `delegate_to` hand-off
+now correctly charges the delegating department for the real tokens its own
+reasoning spent) and explicitly left the reporting side open: "the
+delegator's own token spend, while now correctly charged, has no field on
+the final result dict a caller sees," and named the concrete fix shape in
+advance - give `_DelegationRequest` a token-cost field for
+`_dispatch_delegation()` to fold into the delegate's own result "under its
+own key (the same setdefault, don't-clobber-the-inner-frame shape that
+section already uses for `delegated_from`/`delegation_chain`)." This session
+picked that up rather than re-deriving it.
+
+### 🔎 Confirmed the gap, then confirmed the obvious fix shape would reopen a different one
+
+Before writing anything: ran the existing `tests/test_delegate_to_token_billing.py`
+scenario and inspected the returned result dict directly - `budgets.expense_breakdown()`
+already showed the delegator's real charge (as checkpoint 131 left it), but
+nothing on the dict itself - no `delegator`-prefixed key, nothing under
+`tokens_used`/`token_cost` (those belong to whichever agent actually did the
+work) - named it. A caller had to go around the result entirely, to the
+budget manager's own expense log, to learn the delegator spent anything.
+
+Checkpoint 131's suggested shape (`result.setdefault("some_key", request.token_cost_info)`)
+was the obvious first instinct, but tracing it against `delegated_from`/
+`delegation_chain`'s own comment block stopped that short: those two fields
+use plain `setdefault` deliberately, because in an A→B→C chain only the
+innermost frame's view is correct and an outer frame's attempt must be a
+no-op. Token spend is the opposite case - in a chain where **more than one**
+delegator used `delegate_to` and therefore spent real tokens before handing
+off, every one of those charges is real money already drawn from that
+department's budget, and a plain `setdefault` would silently keep only the
+innermost delegator's entry and drop every outer one. Built a repro before
+committing to the fix: a two-hop chain (`sales → engineering → design`,
+both hops via `delegate_to`, each spending a distinct token count) run
+against a first-draft single-key `setdefault` implementation did exactly
+that - `engineering_head`'s entry survived, `sales_head`'s silently vanished
+from the result even though `sales`'s budget really was charged for it.
+
+### 🔧 Fix
+
+- **`_DelegationRequest`** (`task_executor_v2.py`) gained five new fields -
+  `tokens_used`, `token_cost`, `token_cost_charged`, `token_budget_note`,
+  `provider_used` - mirroring the normal completed/escalated return dict's
+  own token fields exactly. Populated only by the mid-reasoning
+  `delegate_to` tool path (which now captures `_charge_token_cost()`'s
+  return value instead of discarding it); left at the all-zero/`None`
+  defaults by the `should_execute()`-driven delegate path above it, which
+  returns before any LLM call ever runs and genuinely has nothing to report.
+- **`_dispatch_delegation()`** now builds `result["delegator_token_costs"]`
+  as a **list**, not a single key: `result.setdefault("delegator_token_costs", []).insert(0, {...})`,
+  gated on `request.tokens_used` so a zero-token hop (no real LLM, or a
+  provider that reported none) adds nothing - the same "skip, don't log a
+  noise zero" rule `_charge_token_cost()` already follows. `insert(0, ...)`
+  rather than `append()`: each frame only discovers its own entry on the
+  way back UP the call stack (innermost delegator's entry is found first),
+  but inserting at the front keeps the list in the same outermost-first,
+  chronological order `delegation_chain` already uses, so the two fields
+  read consistently side by side.
+- **`main_v2.py`**'s `show_task()` CLI now prints one `Delegator Token
+  Spend (<agent_id>): <tokens> ($<cost>)` line per entry, including the
+  `[NOT CHARGED: ...]` suffix on the same pattern the existing `Tokens
+  Used:` line already uses when a charge was declined - the gap this
+  closes is a disclosure one, and an unseen field on a dict a human never
+  looks at directly isn't actually disclosed.
+
+### Behavior change: no execution or billing change - reporting only
+
+Nothing about delegation's mechanics, trust updates, or - critically - the
+`request_expense()` calls that actually move money changed at all; this
+session touched zero lines in `_charge_token_cost()` itself. The only
+observable difference is that a result dict (and the CLI view built on it)
+now contains data that was previously real, charged, and completely
+unreachable outside `budgets.expense_breakdown()`.
+
+### 🧪 Validation
+
+New `tests/test_delegate_to_token_cost_visibility.py` (3 tests, run twice
+back-to-back): (1) a single delegate_to hand-off's `delegator_token_costs`
+has exactly one correct entry, and the delegate's own top-level
+`tokens_used`/`token_cost` stay distinct from it; (2) the two-hop
+`sales → engineering → design` chain described above keeps **both**
+delegators' entries, in outermost-first order matching `delegation_chain`,
+each tied to its own correctly-charged budget expense - the exact case a
+plain `setdefault` lost; (3) a zero-token `delegate_to` hop leaves the key
+absent entirely, not an empty or zero-valued entry, matching every other
+optional field's absence-means-never-computed convention in this module.
+
+`python3 -m py_compile task_executor_v2.py main_v2.py
+tests/test_delegate_to_token_cost_visibility.py` - clean. New file run
+twice back-to-back - identical output both times. Full `tests/test_*.py`
+suite - **115/115 files, twice back-to-back, zero failures**, including
+the unmodified `tests/test_delegate_to_token_billing.py` (billing itself,
+proven untouched) and `tests/test_delegation_detail_visibility.py` (the
+existing CLI-visibility sibling this change extends rather than replaces).
+Exercised the new CLI line live: fed `main_v2.show_task()` a crafted
+two-entry `delegator_token_costs` (one charged, one declined) through a
+real `data/tasks.json` and confirmed both lines render correctly,
+including the `[NOT CHARGED: ...]` suffix on the declined entry -
+output kept in this checkpoint's own session, not committed. Restored
+`data/agent_states.json`/`data/performance_metrics.json` and removed every
+generated `data/budgets.json`/`data/workflows.json`/`data/tasks.json` churn
+after every run, per CLAUDE.md.
+
+### 🔬 Research (slice 6, security advisories - `http.server`/`wsgiref`)
+
+Per the rotation (checkpoint 131 named slice 6, last checked 2026-12-13, as
+the next-oldest), re-checked and went one step further than the module-name
+grep this slice's prior entries used: two new CVEs
+(CVE-2025-13836 - `http.client` read-buffering DoS; CVE-2026-147483 -
+conflicting `Content-Length` response splitting) plus a write-up on CRLF/
+header-newline injection in `http.server.send_header()` and the genuinely
+assigned CVE-2026-0865 (`wsgiref.headers.Headers` header newline injection).
+The last one got a real look, not a dismissal-by-module-name, because it is
+server-side like this project's own `web_server.py` - unlike every prior
+`http.client` finding in this slice, which is outbound-only and this
+codebase makes no outbound HTTP calls through. **Still not applicable**:
+`wsgiref` is imported nowhere in this codebase (zero grep hits), and
+`web_server.py`'s only two `send_header()` call sites
+(`_send_json()`/`_send_html()`) pass a hardcoded field name with either a
+hardcoded value or `str(len(body))` - never attacker-controlled content, so
+there is no header value for a CRLF/newline injection to land in. **No code
+or dependency change.** Full details, including the re-derived six-slice
+date table, in `RESEARCH_LOG.md`'s 2026-12-20 entry. Slice 1 (model/provider
+landscape, last checked 2026-12-14) is now the oldest for next session.
+
+### 📝 Next Steps
+
+- **Closed this session**: a delegator's real, already-charged token spend
+  from a mid-reasoning `delegate_to` hand-off is now visible on the result
+  dict (`delegator_token_costs`, a list so a multi-hop chain can't lose any
+  delegator's entry the way a plain `setdefault` would) and on the CLI's
+  `show <task_id>` view - closing the exact gap checkpoint 131 named and
+  left open.
+- All standing policy-question items from checkpoints 42-131's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (by design, per checkpoint 97/98), `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note,
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer, whether
+  `OrganizationDecisionMaker` should be wired up or retired, and
+  `data/tasks.lock` (not yet `.gitignore`d, not decided unilaterally) -
+  unchanged, still open. The skill_level gate remains the most actionable
+  owner decision pending.
+- Next session's research slice should be slice 1 (model/provider
+  landscape, last checked 2026-12-14) per the rotation - re-derive against
+  the full six-slice table before relying on this note.
+
+### Files Modified
+- `task_executor_v2.py` - `_DelegationRequest` gained five token-cost
+  fields; the `delegate_to` early-return branch now populates them from
+  `_charge_token_cost()`'s own return value instead of discarding it;
+  `_dispatch_delegation()` now folds each delegator's entry into a new
+  `result["delegator_token_costs"]` list.
+- `main_v2.py` - `show_task()` now prints one `Delegator Token Spend` line
+  per entry in `delegator_token_costs`.
+- `tests/test_delegate_to_token_cost_visibility.py` - new, 3 tests.
+- `RESEARCH_LOG.md` - 2026-12-20 slice 6 re-check entry.
+
+---
+
 # Daily Progress Report - December 18, 2026
 
 ## 🐛 CHECKPOINT 131: A MID-REASONING `DELEGATE_TO` CALL LEFT ITS DEPARTMENT'S REAL TOKEN SPEND COMPLETELY UNBILLED - CARRIED FORWARD FROM CHECKPOINTS 129 AND 130

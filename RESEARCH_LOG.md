@@ -18,6 +18,59 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-20 — Slice 6 re-check: security advisories touching `http.server`/`wsgiref` (TWO NEW CVEs, ONE NEW WRITE-UP, NONE APPLICABLE)
+
+Checkpoint 131's Next Steps named slice 6 as due; re-derived the full
+six-slice date table rather than trusting that pointer alone: 6 (12-13) <
+1 (12-14) < 4 (12-15) < 2 (12-16) < 3 (12-17) < 5 (12-18). Slice 6
+confirmed oldest.
+
+Searched "Python CVE 2026 December CPython http.server socketserver
+security advisory" and a follow-up on the `send_header()`/`wsgiref`
+header-injection write-up it surfaced. **Two items new since the
+2026-12-13 baseline** (which had already covered `getaddrinfo`,
+`http.client` CONNECT-tunnel CRLF, chunk-length parsing, and
+`http.cookiejar`):
+
+- **CVE-2025-13836** — excessive read buffering DoS in `http.client`
+  (python.org security-announce, per a Red Hat bug tracker entry and the
+  mailing-list thread itself).
+- **CVE-2026-147483** (a third-party tracker's ID, published 2026-12-11) —
+  `http.client` accepting responses with conflicting `Content-Length`
+  headers, enabling response splitting.
+- **Not a new CVE, but a new write-up worth checking on its own merits**:
+  a 2026-04-24 post describing CRLF/header-newline injection in
+  `http.server`'s `send_header()` and in `wsgiref`, and a related, genuinely
+  assigned **CVE-2026-0865** (`wsgiref.headers.Headers` allows header
+  newline injection) with Red Hat/Fedora trackers showing shipped fixes.
+  This one got a closer look than the others precisely because, unlike
+  every `http.client` finding to date, it is server-side — the same shape
+  as this project's own `web_server.py`.
+
+**None apply to this codebase - checked past the module-name grep this
+time, into the actual call sites.** `web_server.py` is the only HTTP
+surface here (`from http.server import BaseHTTPRequestHandler,
+ThreadingHTTPServer`) and `wsgiref` is not imported anywhere
+(`grep -rn wsgiref --include=*.py .` - zero hits). Its two `send_header()`
+call sites (`_send_json()`/`_send_html()`) only ever send a hardcoded
+field name with either a hardcoded value (`"application/json"`,
+`"text/html; charset=utf-8"`) or `str(len(body))` - an int's string form,
+never a byte of request-derived or otherwise attacker-controlled data.
+CRLF/header-newline injection needs attacker-controlled content reaching
+a header value; there is none here to inject. The `http.client` findings
+remain not-applicable for the same standing reason the 2026-12-13 entry
+already gave: this codebase never makes an outbound HTTP request through
+`http.client` itself (`llm_provider.py`'s real-provider branches go
+through third-party SDKs' own HTTP stacks, and those SDKs are confirmed
+not installed in this environment).
+
+**No code or dependency change.** Rotation pointer now slice 1 (model/
+provider landscape, last checked 2026-12-14) - re-derive against the full
+six-slice table before relying on this note, same caution every prior
+rotation entry has given.
+
+---
+
 ## 2026-12-18 — Slice 5 re-check: OTel GenAI semantic conventions (STILL DEVELOPMENT, ONE STRUCTURAL CHANGE)
 
 Checkpoint 130's Next Steps named slice 5 as next in rotation (last
