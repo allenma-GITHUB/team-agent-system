@@ -18,6 +18,73 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-21 — Slice 1 re-check: model/provider landscape (GPT-4-turbo shutdown date UNCONFIRMED - network-blocked; Claude side clean)
+
+Checkpoint 132's Next Steps named slice 1 as due; re-derived the full
+six-slice date table rather than trusting that pointer alone: 6 (12-13) <
+1 (12-14) < 4 (12-15) < 2 (12-16) < 3 (12-17) < 5 (12-18) < 6 (12-20, just
+re-checked for checkpoint 132). Slice 1 (12-14) confirmed oldest.
+
+This slice exists because of the "Open watch item" every prior slice-1
+entry has carried forward: `llm_provider.py` hardcodes model IDs
+(`claude-sonnet-5`, `claude-opus-5`, `gpt-4o`, `gpt-4-turbo`, `gpt-3.5-turbo`,
+`nvidia/nemotron-3-ultra-550b-a55b`) and a provider-side deprecation
+degrades this system to its mock fallback **silently** - no exception, no
+log line, just a worse answer. Checked the authoritative page for each
+provider this session can reach.
+
+**Claude side - clean.** Fetched `platform.claude.com/docs/en/about-claude/model-deprecations`
+directly (not a search snippet) and read its full model-status table.
+Both hardcoded IDs are **Active**, not even Legacy: `claude-sonnet-5`
+(tentative retirement "not sooner than June 30, 2027") and `claude-opus-5`
+("not sooner than July 24, 2027"). Neither appears anywhere in the
+deprecation-history table. The only Claude-5-line casualties so far are
+the **4.x** generation - `claude-sonnet-4-5-20250929` (retired on
+Anthropic-operated platforms November 30, 2026) and `claude-opus-4-5-20251101`
+(deprecated November 23, 2026, retiring January 22, 2027) - neither of
+which this codebase references. No action needed; this half of the watch
+item is unambiguously fine for well over a year.
+
+**OpenAI side - could not verify, not "checked and clean."**
+`developers.openai.com` is not in this session's network allowlist
+(`WebFetch` failed with `getaddrinfo ENOTFOUND` - the proxy, not the
+site, refused it) and `platform.openai.com`/`help.openai.com` were not
+tried once the pattern was clear. A plain web search surfaced a
+third-party report that `gpt-4-turbo` (one of this file's three hardcoded
+OpenAI IDs) has an official shutdown date of **October 23, 2026** -
+already two months in the past as of today - with `gpt-5.6-sol` as the
+named replacement, plus a separate, lower-confidence mention of
+`gpt-4o`/`gpt-4o-mini` shutting down January 14, 2027. **Neither figure is
+trusted here**: the search tool's own summary flagged the source table as
+"garbled" and found a community-forum post giving a conflicting date
+(2026-03-26) for a related snapshot. Recording the lead rather than either
+asserting it as fact or silently dropping it, per this log's own
+"nothing changed is a valid entry, do not manufacture findings" rule cutting
+both ways - an unconfirmed finding is not a confirmed non-finding either.
+**If real**, this codebase's own documented fallback (silent degrade to
+mock) means a live OpenAI deployment using this `llm_provider.py` could
+already be getting worse answers than it thinks it's paying for, with
+nothing in logs or test output to say so - this is exactly the risk the
+watch item exists to catch, and exactly why it can't be closed on an
+unconfirmed date.
+
+**No code change.** Confirming or refuting the `gpt-4-turbo` date needs a
+reachable copy of `developers.openai.com/api/docs/deprecations` (or
+`platform.openai.com`'s own deprecations page) - next session should try
+WebFetch against `platform.openai.com/docs/deprecations` or ask the
+owner whether this environment's network allowlist can add the OpenAI
+docs host, before relying on today's unverified lead. This is also not a
+dependency question at all (no package versions involved) and even a
+confirmed deprecation would only justify updating a hardcoded string
+constant, not adding anything - never grounds to skip verifying it
+properly first.
+
+**Rotation pointer now slice 4** (durable execution/persistence, last
+checked 2026-12-15) - re-derive against the full six-slice table before
+relying on this note, same caution every prior rotation entry gives.
+
+---
+
 ## 2026-12-20 — Slice 6 re-check: security advisories touching `http.server`/`wsgiref` (TWO NEW CVEs, ONE NEW WRITE-UP, NONE APPLICABLE)
 
 Checkpoint 131's Next Steps named slice 6 as due; re-derived the full

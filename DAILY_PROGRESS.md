@@ -1,3 +1,174 @@
+# Daily Progress Report - December 21, 2026
+
+## 🐛 CHECKPOINT 133: THE WEB DASHBOARD'S OWN "MIRRORS main_v2.show_task() FIELD-FOR-FIELD" COMMENT WAS FALSE - IT NEVER RENDERED CHECKPOINT 132'S delegator_token_costs AT ALL
+
+### Housekeeping: local HEAD was detached again, same recurring container-lifecycle quirk
+
+Session started with local `HEAD` detached one commit ahead of where local
+`main` pointed (at `bda532e`, checkpoint 132's own commit). `git fetch
+origin` showed `origin/main` was already at that same commit - checkpoint
+132 had in fact been pushed; only the local branch pointer was stale, the
+exact shape checkpoints 119/121/126/127/129/131 already flagged. Fast-
+forwarded local `main` to match; nothing to re-push.
+
+### Found by following up on checkpoint 132's own change, not by re-deriving from scratch
+
+Checkpoint 132 gave `main_v2.show_task()` a new `Delegator Token Spend`
+line per entry in `result['delegator_token_costs']`. `web_server.py`'s
+`/api/tasks/<id>` endpoint returns the task's full, unfiltered `result`
+dict (confirmed by reading `do_GET()` - `self._send_json(task)`, no
+summarizing), so the new field already reaches the browser. The question
+was whether the dashboard's own JS actually displays it - and
+`static/dashboard.html`'s `renderTaskDetail()` carries a comment, directly
+above the block it sits in, claiming to mirror `main_v2.show_task()`
+"field-for-field, including its `.get()` guards." That claim is exactly
+the kind of thing checkpoint 111 already proved false once (the
+`tokens_used`/`quality_score` truthy-vs-presence bug) - worth re-checking
+every time the CLI view changes, not just trusting the comment.
+
+### 🔎 Confirmed live before writing a fix
+
+Extracted the real `renderTaskDetail()`, `moneyPrecise()`, and
+`escapeHtml()` source straight out of `static/dashboard.html` by brace-
+matching (same "no JS engine in the committed test suite, but still run
+the real source under node" technique checkpoints 109-111 established),
+stubbed the two DOM calls it makes, and ran it under node against the
+real two-hop `sales -> engineering -> design` `delegate_to` chain result
+`test_delegate_to_token_cost_visibility.py`'s own multi-hop test already
+proves live - `delegation_chain: ["sales_head", "engineering_head",
+"design_head"]`, `delegator_token_costs` holding both delegators' real,
+distinct charges, one of them marked `token_cost_charged: false`:
+
+    PRE-FIX:  rendered HTML contains "Delegation Chain: sales_head →
+              engineering_head → design_head" (the names, via a DIFFERENT
+              field) but NOTHING naming either delegator's token count,
+              cost, or the [NOT CHARGED] note on the declined one -
+              "Delegator Token Spend" appears zero times, "4000" (the
+              crafted token count) appears zero times.
+    POST-FIX: both delegators' lines render, in the same outermost-first
+              order as Delegation Chain, with the [NOT CHARGED: budget
+              exhausted] note surviving on the declined entry.
+
+The money was never actually at risk - `budget_manager.expense_breakdown()`
+and the CLI (since checkpoint 132) both already show it correctly. This
+is a pure disclosure gap, the same shape as checkpoints 119-121/126, just
+one layer further out than any of those: CLI fixed, API already passes
+the field through untouched, only the browser's own rendering code never
+grew the matching block.
+
+### 🔧 Fix
+
+`static/dashboard.html`'s `renderTaskDetail()` gained one new block,
+positioned (to match `main_v2.show_task()`'s own field order exactly)
+right after `Delegation Confidence` and before `Delegation Declined`:
+guarded on `result.delegator_token_costs && result.delegator_token_costs.length`
+(a non-empty-list check, not mere truthiness of a possibly-absent key, and
+not a presence check that would render an empty `<dd>` for an empty
+list), it renders one `<dt>Delegator Token Spend</dt>` with a single
+`<dd>` holding one `<br>`-joined line per entry -
+`"<agent_id>: <tokens> ($<cost>)"`, with the same `[NOT CHARGED: ...]
+<span class="not-charged">` suffix the existing `Tokens Used` line
+already uses for a declined charge. No change to `_task_summary()` or any
+API route - the gap was entirely in `dashboard.html`'s own rendering code,
+not in what the server sends.
+
+### Behavior change: no - disclosure only
+
+Nothing about delegation, billing, or any other field's rendering
+changed. The only observable difference is that the task-detail panel
+now shows money that was always real, always correctly charged, and
+previously visible only via the CLI (since checkpoint 132) or a direct
+read of `budget_manager.expense_breakdown()`.
+
+### 🧪 Validation
+
+New `tests/test_dashboard_delegator_token_cost_visibility.py` (4 tests,
+run twice back-to-back): (1) the real source contains the new block, in
+the correct position relative to `Delegation Confidence`/`Delegation
+Declined`, guarded by a non-empty-list check; (2) a pure-Python mirror of
+the fixed logic renders both delegators' lines correctly, with the
+`[NOT CHARGED]` note on the declined one, and renders nothing for a
+non-delegated task; (3) the real, unmodified `renderTaskDetail()` source,
+run live under node against the real two-hop result shape, actually
+contains `"Delegator Token Spend"`, both agent IDs, both token counts, and
+the `[NOT CHARGED: budget exhausted]` note; (4) a normal non-delegated
+task's rendered HTML contains no `Delegator Token Spend` text at all.
+`python3 -m py_compile` clean on the new test file and every `.py` file
+touched this session (none besides the test - the fix itself is JS).
+Full `tests/test_*.py` suite - **116/116 files, twice back-to-back, zero
+failures**, including the unmodified `test_delegate_to_token_cost_visibility.py`
+(the CLI/result-dict side checkpoint 132 fixed, proven untouched) and
+`test_dashboard_token_cost_presence.py` (this file's own closest sibling
+- the truthy-vs-presence bug checkpoint 111 fixed, also proven untouched).
+
+### 🔬 Research (slice 1, model/provider landscape)
+
+Per the rotation (checkpoint 132 named slice 1, last checked 2026-12-14,
+as the next-oldest), re-checked both providers `llm_provider.py`
+hardcodes model IDs for. **Claude side clean**: fetched
+`platform.claude.com/docs/en/about-claude/model-deprecations` directly
+and confirmed both `claude-sonnet-5` and `claude-opus-5` are **Active**,
+tentative retirement no sooner than mid-2027 - neither appears in the
+deprecation history at all. **OpenAI side left genuinely unresolved, not
+dismissed**: `developers.openai.com` is outside this session's network
+allowlist (`WebFetch` refused by the proxy, not the site), and a plain
+search surfaced an unconfirmed, "garbled"-per-the-tool-itself claim that
+`gpt-4-turbo` (hardcoded here) already shut down October 23, 2026, which
+conflicts with another source's date for a related snapshot. Recorded as
+an open lead for next session to verify with real page access rather than
+either asserted as fact or silently dropped - full writeup in
+`RESEARCH_LOG.md`'s 2026-12-21 entry, including why an unconfirmed
+deprecation claim for a hardcoded model ID this codebase's own fallback
+design would silently paper over is worth chasing down properly rather
+than leaving open indefinitely. Slice 4 (durable execution/persistence,
+last checked 2026-12-15) is now the oldest for next session.
+
+### 📝 Next Steps
+
+- **Closed this session**: `static/dashboard.html`'s task-detail panel now
+  renders each delegator's own real, already-charged token spend
+  (`delegator_token_costs`) the same way `main_v2.show_task()` has since
+  checkpoint 132 - the dashboard's own "mirrors field-for-field" claim is
+  now actually true for this field.
+- **New from this session's research**: confirm (or refute)
+  `gpt-4-turbo`'s actual shutdown status against a reachable copy of
+  OpenAI's own deprecations page (`developers.openai.com` is currently
+  outside this environment's network allowlist) before relying on the
+  October 23, 2026 date an unconfirmed web search turned up. If real,
+  `llm_provider.py`'s hardcoded `gpt-4-turbo` ID (two call sites) needs an
+  owner decision on a replacement model, not a unilateral swap.
+- All standing policy-question items from checkpoints 42-132's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (by design, per checkpoint 97/98), `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note,
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer, whether
+  `OrganizationDecisionMaker` should be wired up or retired, and
+  `data/tasks.lock` (not yet `.gitignore`d, not decided unilaterally) -
+  unchanged, still open. The skill_level gate remains the most actionable
+  owner decision pending.
+- Next session's research slice should be slice 4 (durable execution/
+  persistence, last checked 2026-12-15) per the rotation - re-derive
+  against the full six-slice table before relying on this note.
+
+### Files Modified
+- `static/dashboard.html` - `renderTaskDetail()` gained a
+  `delegator_token_costs` rendering block, positioned between Delegation
+  Confidence and Delegation Declined.
+- `tests/test_dashboard_delegator_token_cost_visibility.py` - new, 4 tests.
+- `RESEARCH_LOG.md` - 2026-12-21 slice 1 re-check entry.
+
+---
+
 # Daily Progress Report - December 20, 2026
 
 ## 🐛 CHECKPOINT 132: A DELEGATOR'S REAL, ALREADY-CHARGED TOKEN SPEND HAD NO FIELD ON THE RESULT A CALLER COULD SEE - THE VISIBILITY HALF OF CHECKPOINT 131 LEFT OPEN
