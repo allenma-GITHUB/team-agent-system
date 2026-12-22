@@ -114,10 +114,15 @@ def test_step_line_block_uses_presence_checks():
 
     source = _dashboard_source()
     assert 'if ("quality_score" in result) extra +=' in source
-    assert 'if ("tokens_used" in result) extra +=' in source
+    # Checkpoint (workflow step NOT CHARGED visibility) wrapped this guard's
+    # body in braces to add a token_cost_charged check alongside the
+    # existing presence check - still a presence check, just no longer a
+    # bare single-statement `if`.
+    assert 'if ("tokens_used" in result) {' in source
     # Regression guard: must not have regressed to the original truthy forms.
     assert "if (result.quality_score) extra +=" not in source
     assert "if (result.tokens_used) extra +=" not in source
+    assert "if (result.tokens_used) {" not in source
 
 
 def test_real_zero_token_cost_renders_in_task_detail():

@@ -722,6 +722,21 @@ def workflow_status(instance_id: str):
                 detail += f" (quality {result['quality_score']})"
             if "tokens_used" in result:
                 detail += f" (${result.get('token_cost', 0):.5f})"
+                # A step's own separate token charge (charged after the LLM
+                # call returns, independently of the labor charge that gated
+                # whether this step ran at all - see task_executor_v2.py's
+                # _charge_token_cost()) can be declined even though the step
+                # genuinely executed and completed. show_task() has flagged
+                # this same shape with a [NOT CHARGED: ...] note since that
+                # field existed; this sibling site, reading the identical
+                # per-step result dict, never grew the matching check - a
+                # step whose charge was refused printed the exact same line
+                # as one that was actually billed. Confirmed live: draining
+                # a department's budget down to exactly its labor cost left
+                # a real, completed step reporting "($0.00500)" with no
+                # indication the $0.005 was never actually charged.
+                if result.get("token_cost_charged") is False:
+                    detail += f" [NOT CHARGED: {result.get('token_budget_note')}]"
             print(detail)
 
 

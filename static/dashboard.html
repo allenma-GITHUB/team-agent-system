@@ -753,7 +753,19 @@ async function loadWorkflows() {
           // exploding-provider except-branch shape) was dropped by this
           // truthy check as if the step had no result at all.
           if ("quality_score" in result) extra += ` (quality ${result.quality_score})`;
-          if ("tokens_used" in result) extra += ` ($${(result.token_cost || 0).toFixed(5)})`;
+          if ("tokens_used" in result) {
+            extra += ` ($${(result.token_cost || 0).toFixed(5)})`;
+            // Same [NOT CHARGED: ...] disclosure renderTaskDetail()'s own
+            // Tokens Used line already shows for a declined charge - a
+            // step's separate token charge (task_executor_v2.py's
+            // _charge_token_cost(), run after the labor charge that gated
+            // whether the step executed at all) can fail even on a step
+            // that genuinely ran and completed, and this line showed the
+            // dollar figure either way with nothing to tell them apart.
+            if (result.token_cost_charged === false) {
+              extra += ` <span class="not-charged">[NOT CHARGED: ${escapeHtml(result.token_budget_note || "")}]</span>`;
+            }
+          }
           line += `<br><span class="muted">&nbsp;&nbsp;${extra}</span>`;
         }
         return line;

@@ -18,6 +18,50 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-22 — Slice 4 re-check: Temporal / durable execution (TWO ITEMS FOUND, VERDICT UNCHANGED)
+
+Per the rotation (checkpoint 133 named slice 4, last checked 2026-12-15, as
+the oldest), re-derived the full six-slice table rather than trusting that
+single line, per the discipline the 2026-12-15 entry itself asked future
+sessions to follow: 1 (12-21) < 2 (12-16) < 3 (12-17) < 4 (12-15) < 5
+(12-18) < 6 (12-20) - slice 4 is still the genuinely oldest. Checked it.
+
+Searched "Temporal.io durable execution changelog December 2026" and "DBOS
+transact Python durable workflows news December 2026":
+
+- **Temporal published a "Product Edition: December 2026" post
+  (2026-12-14)**, headlined by "Temporal Labs," a monthly usage credit for
+  Temporal Cloud, and a round of updates for "durable apps and agents." The
+  pre-release changelog's latest dated entry (2026-12-09) scopes **Custom
+  Roles to a single Project** on Temporal Cloud - a resource-organization/
+  access-control feature, same category as November's Projects-to-Public-
+  Preview item the 2026-12-15 entry already logged, not a change to the
+  workflow/replay model itself.
+- **DBOS**: the package index now shows **3.7.0** (up from the `2.27`/`3.7.0`
+  numbering inconsistency the prior entry flagged as unresolved - still
+  unresolved, just a newer data point on each side of it) released
+  2026-11-24. October's roundup (workflow rewind, a DBOS Transact Enterprise
+  offering, sharded-Postgres scaling claims) remains the newest substantive
+  content; nothing December-dated beyond the version bump itself turned up.
+
+Neither item changes this project's standing answer. The slice's trigger
+condition, per `DAILY_ROUTINE_PROMPT.md`, is still "relevant only if
+Postgres is ever on the table" - it is not, and `CLAUDE.md`'s zero-
+dependency, stdlib-only constraint stands regardless of what either project
+ships (DBOS, same as always, would mean both a new dependency and a
+Postgres connection string this project's own `workflows.py`/`budgets.py`
+already do by hand with nothing but the standard library and flat JSON
+files).
+
+**No code change. No dependency change.** Re-ran the full six-slice table
+after this check: 1 (12-21) < 2 (12-16) < 3 (12-17) < 5 (12-18) < 6 (12-20)
+< 4 (12-22, this entry) - slice 2 (MCP spec changes, 12-16) is now the
+genuinely oldest for the next session.
+
+Sources: [temporal.io/changelog](https://temporal.io/changelog), [Temporal product edition - December 2026](https://temporal.io/blog/december-2026-temporal-product-edition), [DBOS on PyPI](https://pypi.org/project/dbos)
+
+---
+
 ## 2026-12-21 — Slice 1 re-check: model/provider landscape (GPT-4-turbo shutdown date UNCONFIRMED - network-blocked; Claude side clean)
 
 Checkpoint 132's Next Steps named slice 1 as due; re-derived the full

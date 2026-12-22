@@ -1,3 +1,228 @@
+# Daily Progress Report - December 22, 2026
+
+## 🐛 CHECKPOINT 134: A WORKFLOW STEP'S DECLINED TOKEN CHARGE PRINTED THE SAME DOLLAR FIGURE AS ONE THAT WAS ACTUALLY BILLED - IN BOTH THE CLI AND THE DASHBOARD
+
+### The scheduled Routine's stored prompt has drifted from `DAILY_ROUTINE_PROMPT.md` - flagged, not fixed here
+
+Before any build work: this session's fired prompt was a generic template
+referencing a `ROADMAP.md` (doesn't exist in this repo) and "Phase 1
+(Agent Specialization)" work (this repo is 133 checkpoints past that - full
+departments, budgets, workflows, delegation, and agent tool-calling already
+shipped). It does not match `DAILY_ROUTINE_PROMPT.md`, the actual
+version-controlled stored prompt `CLAUDE.md` names as the source of truth
+for this Routine. Per `CLAUDE.md`'s own instruction ("if they drift, this
+file is the intent and the Routine is what actually runs"), this session
+followed `DAILY_ROUTINE_PROMPT.md`/`CLAUDE.md`'s real methodology instead -
+checkpoint numbering continues from 133, not a restart. **This drift itself
+cannot be fixed from inside a session** (`CLAUDE.md`: "It cannot be updated
+by an agent session - changes are pasted into the Routine by its owner") -
+flagged to the owner directly (push notification) so the current
+`DAILY_ROUTINE_PROMPT.md` content gets re-pasted into the Routine's settings
+on claude.ai.
+
+### No fresh defect found in the modules a background sweep covered first
+
+Per CLAUDE.md's instruction to prove a defect before fixing it, swept
+`web_server.py`'s non-`_task_summary` routes, `agent_decisions.py`,
+`agent_state.py`, `agent_loop.py`, `tools.py`, `strategy.py`, `core.py`,
+`main_v2.py`'s CLI argument handling, `task_executor_v2.py`, `workflows.py`,
+and `performance.py` for anything not already fixed or on the standing
+policy-question list (below). Traced several near-misses to ground before
+discarding them: `strategy.py`'s `apply_reallocations()` not re-validating
+`propose_reallocations()`'s snapshot (disclosed in its own docstring, no
+real concurrent caller exists); a budget-reservation-leak shape in
+`workflows.py`'s escalation branch (traced fully - `complete_step()`
+already resets ESCALATED/PAUSED back to IN_PROGRESS on any later real
+completion, so this isn't live); `task_executor_v2.py`'s `add_task`/
+`remove_task` pairing (verified matching at all three real call sites).
+None held up - this matches an identical empty sweep already on record
+(`DAILY_PROGRESS.md`'s own earlier entry, same module set minus
+`workflows.py`'s later additions), which named `static/dashboard.html`'s
+own JS logic as the genuinely under-audited ground: Python-side tests cover
+field-wiring, but nobody had re-walked its rendering logic end to end since
+checkpoint 133 itself touched it.
+
+### 🔎 Confirmed live before writing a fix
+
+Re-read `static/dashboard.html`'s `loadWorkflows()` against its closest
+Python sibling, `main_v2.py`'s `workflow_status()` - both print a workflow
+step's `tokens_used`/`token_cost` fields via the exact same guard
+(`"tokens_used" in result`, fixed to a presence check at checkpoint 111).
+Both CLI functions reading this same per-step result dict shape have a
+third sibling: `main_v2.show_task()` (the plain-task view), which has
+carried a `[NOT CHARGED: <token_budget_note>]` note since checkpoint 45,
+for exactly this reason - a task's token cost is charged *after* its labor
+cost, in a separate call (`task_executor_v2.py`'s `_charge_token_cost()`),
+and can be declined (budget already exhausted by the labor charge) even
+though the task genuinely ran and completed. `workflows.py`'s
+`execute_step()` stores the *exact same* result dict `TaskExecutor.execute()`
+returns for a step as it does for a plain task (confirmed by reading
+`complete_step()` - `instance.step_results[step_id] = result`, unmodified,
+on every completion path, escalated included) - so a step's charge can be
+declined the identical way. But neither `workflow_status()` nor
+`loadWorkflows()` ever checked `token_cost_charged` at all; only
+`show_task()`/`renderTaskDetail()` (checkpoint 89's sibling fix) did.
+
+Proved it live with the real production classes, not a hand-built dict -
+same budget-exhaustion setup `test_token_budget_charge.py`'s own
+`test_insufficient_budget_for_token_cost_is_recorded_not_silently_dropped()`
+uses (a department budget with exactly enough for the step's labor charge
+and nothing left over), driven through a real `WorkflowEngine.execute_step()`
+instead of a submitted task:
+
+```
+engine.execute_step(instance_id, "build", adapter)  # adapter wraps a real
+                                                       # DepartmentHeadAgent
+step_results["build"] = {
+    "status": "completed", "tokens_used": 500, "token_cost": 0.005,
+    "token_cost_charged": False,
+    "token_budget_note": "Insufficient budget: $0.01 requested, $0.00 available",
+    ...
+}
+```
+
+Pre-fix CLI (`workflow status <id>`):
+```
+  build                completed
+    Engineering team completed task (quality 4.0) ($0.00500)
+```
+Pre-fix dashboard (`loadWorkflows()`'s per-step line): identical gap, same
+`($0.00500)` suffix, no `[NOT CHARGED: ...]`. Both looked exactly like a
+step whose $0.005 landed in the department's ledger - it never did; the
+department's `spent` stayed at exactly its labor charge, $0 of the token
+cost was ever applied, and nothing on either human-facing view said so.
+
+### 🔧 Fix
+
+**`main_v2.py`**'s `workflow_status()`: the existing `if "tokens_used" in
+result:` block, right after appending the dollar figure, now appends
+`f" [NOT CHARGED: {result.get('token_budget_note')}]"` whenever
+`result.get("token_cost_charged") is False` - the identical check and
+message shape `show_task()` already uses for a plain task's own declined
+charge.
+
+**`static/dashboard.html`**'s `loadWorkflows()`: the single-statement
+`if ("tokens_used" in result) extra += ...;` became a small block so the
+same `token_cost_charged === false` check could sit alongside it, appending
+` <span class="not-charged">[NOT CHARGED: ...]</span>` - the same span
+class `renderTaskDetail()`'s own Tokens Used line already uses for a
+declined charge, so a declined step reads visually consistent with a
+declined task.
+
+**Left untouched, deliberately**: `workflows.py` needed no change at all -
+`execute_step()`/`complete_step()` already store the full, unmodified
+result dict; the gap was entirely in the two renderers that read it and
+had never grown the one extra check their own sibling site already had.
+
+### Behavior change: no - disclosure only
+
+No budget charge, no workflow transition, no step status changes. The only
+observable difference: a step whose token charge was genuinely declined now
+says so, the same way a plain task with the identical shape already has
+since checkpoint 45/89. A step whose charge actually landed renders exactly
+as before (pinned by test below) - this isn't a new warning that fires on
+every step, only on the one case that was already silently misleading.
+
+### 🧪 Validation
+
+New `tests/test_workflow_step_not_charged_visibility.py` (6 tests, run
+twice back-to-back): (1) a real `WorkflowEngine.execute_step()`, driven
+through a real `DepartmentHeadAgent` whose department budget is exactly
+exhausted by the step's labor charge, produces a `step_results` entry with
+`token_cost_charged=False` and a real `token_budget_note` - proving the
+shape exists in production code, not just in a hand-built fixture; (2) the
+real `main_v2.workflow_status()` (module-level `workflow_engine` singleton
+swapped for one holding this exact instance, then restored), captured via
+stdout redirection, prints `[NOT CHARGED: Insufficient budget...]` alongside
+the real `($0.00500)` figure; (3) the identical CLI path with a fully-funded
+budget (`token_cost_charged=True`) prints the dollar figure with **no**
+spurious note; (4) regex-pins the real `dashboard.html` source: the
+`tokens_used` block now checks `result.token_cost_charged === false` and
+references `token_budget_note`/the `not-charged` class, while the
+checkpoint-111 presence-check guard itself (now the opening line of a brace
+block instead of a bare statement) is still intact and the old truthy form
+hasn't come back; (5)/(6) the real, unmodified `loadWorkflows()` source
+(plus `escapeHtml`/`pctClass`/`bar`/`api`/`wireWorkflowCardActions`,
+extracted the same brace-matching way checkpoints 109-111/133 use for
+`renderTaskDetail()`, with `fetch`/DOM calls stubbed - the first time
+`loadWorkflows()` itself has been run live under node rather than only
+regex-checked, since `wireWorkflowCardActions()`'s DOM querying had
+previously made that impractical) run against a declined-charge payload and
+a fully-charged one respectively: the declined case renders
+`[NOT CHARGED: Insufficient budget: $0.01 requested, $0.00 available]`
+inside a `class="not-charged"` span; the charged case renders the dollar
+figure with no `NOT CHARGED`/`not-charged` text anywhere in the output.
+
+Fixing `loadWorkflows()`'s guard from a single statement to a brace block
+broke one pre-existing, exact-substring assertion in
+`tests/test_dashboard_token_cost_presence.py` (checkpoint 111's own test,
+pinning `'if ("tokens_used" in result) extra +=' in source`) - updated that
+assertion to match the new (still presence-check, now multi-line) shape,
+with an added regression guard that the truthy form hasn't resurfaced
+either way. `python3 -m py_compile` clean on every touched `.py` file. Full
+`tests/test_*.py` suite - **117 files** (116 pre-existing, one of them
+updated, plus this session's new file), twice back-to-back, zero failures.
+
+### 🔬 Research (slice 4, durable execution/persistence)
+
+Per the rotation (checkpoint 133 named slice 4, last checked 2026-12-15, as
+the oldest), re-checked. Nothing changed the standing verdict - see
+`RESEARCH_LOG.md`'s 2026-12-22 entry for the full writeup (Temporal's
+December 2026 product edition and a Cloud `Custom Roles` scoping change;
+DBOS's package index now shows `3.7.0`). The slice's trigger condition,
+unchanged since 2026-12-15: "relevant only if Postgres is ever on the
+table." It is not, and the zero-dependency, stdlib-only constraint stands
+regardless of what either project ships. **No code change. No dependency
+change.**
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session**: the "Team
+  Agent System Daily Improvement" Routine's stored prompt (on claude.ai)
+  has drifted from `DAILY_ROUTINE_PROMPT.md` - it fired a generic,
+  non-project-specific template this session. Re-paste the current
+  `DAILY_ROUTINE_PROMPT.md` content into the Routine's settings.
+- **Closed this session**: workflow steps now disclose a declined token
+  charge the same way plain tasks already do, in both `workflow status`
+  and the dashboard's workflow cards.
+- All standing policy-question items from checkpoints 42-133's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (by design, per checkpoint 97/98), `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note,
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer, whether
+  `OrganizationDecisionMaker` should be wired up or retired, `data/tasks.lock`
+  (not yet `.gitignore`d, not decided unilaterally), and the unconfirmed
+  `gpt-4-turbo` shutdown-date claim (checkpoint 133; `developers.openai.com`
+  still unreachable from this session's network - not re-attempted this
+  session since no build time was left for it after the dashboard fix
+  above) - unchanged, still open.
+- Next session's research slice should be slice 2 (MCP spec changes, last
+  checked 2026-12-16) per the rotation - re-derive against the full
+  six-slice table before relying on this note.
+
+### Files Modified
+- `main_v2.py` - `workflow_status()` gained the `[NOT CHARGED: ...]` note
+  on a step's declined token charge.
+- `static/dashboard.html` - `loadWorkflows()`'s per-step line gained the
+  same note, wrapped in the existing `.not-charged` span style.
+- `tests/test_workflow_step_not_charged_visibility.py` - new, 6 tests.
+- `tests/test_dashboard_token_cost_presence.py` - one assertion updated to
+  match the (still presence-check) brace-block shape this session's fix
+  introduced.
+- `RESEARCH_LOG.md` - 2026-12-22 slice 4 re-check entry.
+
+---
+
 # Daily Progress Report - December 21, 2026
 
 ## 🐛 CHECKPOINT 133: THE WEB DASHBOARD'S OWN "MIRRORS main_v2.show_task() FIELD-FOR-FIELD" COMMENT WAS FALSE - IT NEVER RENDERED CHECKPOINT 132'S delegator_token_costs AT ALL
