@@ -1,3 +1,203 @@
+# Daily Progress Report - December 23, 2026
+
+## 🐛 CHECKPOINT 135: A REAL, GENUINELY-CHARGED SUB-$1 EXPENSE PRINTED AS "$0" IN THE EXPENSE LEDGER - CLI AND DASHBOARD BOTH
+
+### The scheduled Routine's stored prompt is still drifted - flagged again, still not fixable from inside a session
+
+Same gap checkpoint 134 already flagged: this session's fired prompt was
+again the generic, non-project-specific template (`ROADMAP.md`, "Phase 1
+(Agent Specialization)" language) rather than `DAILY_ROUTINE_PROMPT.md` -
+confirming the Routine's stored prompt on claude.ai has not yet been
+re-pasted since checkpoint 134 raised this. Per `CLAUDE.md`'s own
+instruction ("if they drift, this file is the intent and the Routine is
+what actually runs"), this session again followed `DAILY_ROUTINE_PROMPT.md`/
+`CLAUDE.md`'s real methodology instead, continuing checkpoint numbering
+from 134. This still cannot be fixed from inside a session - flagged to
+the owner again (push notification) rather than silently worked around a
+second time with no record.
+
+### Research first (slice 2, MCP spec changes - per the rotation)
+
+Per checkpoint 134's own Next Steps, slice 2 (MCP spec changes) was next.
+Checked: the official spec's latest dated release is still `2026-07-28`
+(a Microsoft MCP security guide, read directly rather than from memory,
+confirms no newer dated revision or release candidate exists as of
+2026-11-26); the draft-only changelog has one November entry (`_meta`
+restored as optional on several message types, 2026-11-06) that sits
+outside any dated core release. Next targets are `2027-03-30`/`2027-09-28`.
+Nothing here changes this project's standing answer - "exposing this
+system as an MCP server" stays a candidate, not a need, and nothing in
+either release touches the stdlib-only, zero-dependency constraint. See
+`RESEARCH_LOG.md`'s 2026-12-23 entry for sources.
+
+### Swept for a fresh defect; most of the codebase came back clean again
+
+Per CLAUDE.md's "prove the defect before fixing it" rule, re-audited
+`budgets.py`, `departments.py`, `tools.py`, `agent_loop.py`, `core.py`,
+`strategy.py`, `visualization.py`, `agent_state.py`, `agent_decisions.py`,
+`llm_provider.py`, `performance.py`, `workflows.py`, and the delegation/
+token-billing section of `task_executor_v2.py` for anything not already
+fixed or on the standing policy-question list. All came back clean -
+every near-miss traced to ground turned out to already be covered
+(`strategy.py`'s `StrategicPlanner.apply_reallocations()` mutates
+`DepartmentBudget.allocated` without `BudgetManager._lock`, unlike every
+sibling mutator in that file - real inconsistency, but its only production
+caller is a single-threaded CLI command with no concurrent caller in the
+same process, so there is no live repro to demonstrate, only a synthetic
+one; `performance.py`'s `PerformanceAnalytics.department_metrics`/`load()`
+gap was already found and explicitly left as "dead weight, not a live
+defect" in an earlier checkpoint; `core.py`'s `agent_registry`/
+`skill_registry` registry-override path in `task_executor_v2.get_agent_
+for_department()` is the same already-flagged standing policy question).
+
+### 🔎 Confirmed live before writing a fix
+
+The one fresh find was in `static/dashboard.html`'s `loadBudgetExpenses()`
+and its CLI sibling, `main_v2.budget_expenses()` - both added later
+(checkpoints ~119-121) than the fix this session reuses. Checkpoint 68
+already fixed exactly this "a sub-$1 total rounds to a misleading $0.00"
+gap for the *aggregated* Spend By Category rollup
+(`performance._format_amount()`, `dashboard.html`'s `amount >= 1 ? money :
+moneyPrecise` ternary) - a real concern because `llm_tokens` expenses at
+this system's placeholder $0.00001/token rate are routinely a fraction of
+a dollar, while `labor`/`workflow_step` expenses in the same breakdown are
+routinely tens or hundreds. The per-expense ledger views that shipped
+later mix the exact same two magnitudes in the exact same list, but never
+got the same treatment - checkpoint 68's fix was never swept to this new
+sibling site.
+
+Confirmed live via a real, unmodified end-to-end `submit`/`process` run
+(no mocked `BudgetManager`, no hand-built `ExpenseRecord`), inside an
+isolated temp directory:
+
+```
+💳 Expense Ledger for 'engineering'
+  ...  engineering  llm_tokens     $0.00  agent=engineering_head task=0001 - 120 tokens via mock
+  ...  engineering  labor          $105.00  agent=engineering_head task=0001 - ...
+```
+
+`request_expense()` for the `llm_tokens` line returned `ok=True` - this
+$0.0012 really was committed against the department's `spent`, not
+declined - and it printed byte-for-byte the same as a $0 charge would.
+The real, unmodified `loadBudgetExpenses()` source has the identical gap:
+fed a crafted `/api/budget-expenses` payload with a genuine $0.0001 entry
+(via the same "extract the function and its helpers, run under node"
+technique checkpoints 109-111/133/134 use), it rendered `$0` - `money()`'s
+0-decimal-place formatting, applied unconditionally to every entry
+regardless of category or size.
+
+### 🔧 Fix
+
+**`main_v2.py`**'s `budget_expenses()`: the per-line amount now goes
+through `performance._format_amount()` (imported alongside `analytics`)
+instead of a bare `f"${e.amount:,.2f}"` - the exact helper
+`generate_report()`'s Spend By Category section already uses for this
+same reason.
+
+**`static/dashboard.html`**'s `loadBudgetExpenses()`: `money(e.amount)`
+became `e.amount >= 1 ? money(e.amount) : moneyPrecise(e.amount)` - the
+identical ternary `loadReport()`'s Spend By Category bars already use one
+panel over.
+
+**Left untouched, deliberately**: `budget_history()`/`loadBudgetRollovers()`
+(rollover totals are summed over a whole budget period, not a single
+token charge - far less likely to land under $1 in practice, and no live
+case was found); `BudgetManager`/`ExpenseRecord` themselves (the amount
+that gets charged, logged, and persisted to `data/budgets.json` was
+already exactly right - `expense_breakdown()`'s own aggregate already
+summed the real `0.0012`, not a rounded one; this was display-only, same
+scope as checkpoint 68's own fix).
+
+### Behavior change: no - disclosure only
+
+No charge, no budget mutation, no field in the persisted JSON changes.
+The only observable difference: an individual expense under $1 now prints
+its real figure instead of a misleadingly rounded `$0`/`$0.00`. An expense
+at or above $1 - the common case for `labor`/`workflow_step` entries -
+renders exactly as before (pinned by the regression tests below).
+
+### 🧪 Validation
+
+New `tests/test_expense_ledger_sub_dollar_precision.py` (6 tests, run
+twice back-to-back): (1) a real `submit`/`process` cycle, no mocking,
+produces a genuine sub-$1 `llm_tokens` charge that now prints at full
+precision (`$0.00120`, not `$0.00`) alongside a real >= $1 `labor` charge
+in the same task, each judged on its own magnitude; (2) a real >= $1
+labor expense keeps its original 2-decimal form, with the expected figure
+derived from `AgentProfile.hourly_rate()`'s own constants rather than a
+hardcoded number, so this doesn't silently stop checking anything if
+`engineering_head`'s configured rate ever changes; (3) regex-pins the
+real `dashboard.html` source for the `e.amount >= 1 ? money(e.amount) :
+moneyPrecise(e.amount)` ternary; (4)/(5)/(6) the real, unmodified
+`loadBudgetExpenses()` source (plus `escapeHtml`/`money`/`moneyPrecise`/
+`api`, extracted the same brace-matching way checkpoint 134 uses for
+`loadWorkflows()`) run under node against a sub-$1 entry, a >= $1 entry,
+and a mixed list of both - the sub-$1 case renders `$0.00120` with no
+bare `>$0<` anywhere in the output; the >= $1 case keeps `$210`-style
+whole/2-decimal formatting with no spurious extra digits; the mixed case
+confirms each entry is judged independently, not once per render.
+`python3 -m py_compile` clean on `main_v2.py`. Full `tests/test_*.py`
+suite - **118 files** (117 pre-existing, unmodified, plus this session's
+new file) - twice back-to-back, zero failures.
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised twice
+  now**: the "Team Agent System Daily Improvement" Routine's stored
+  prompt (on claude.ai) is still drifted from `DAILY_ROUTINE_PROMPT.md` as
+  of this session - checkpoint 134 already asked for the current
+  `DAILY_ROUTINE_PROMPT.md` content to be re-pasted into the Routine's
+  settings, and this session's fired prompt shows that hasn't happened
+  yet.
+- **Closed this session**: the expense ledger (CLI `budget expenses` and
+  the dashboard's Expense Ledger panel) now shows a real sub-$1 expense at
+  full precision instead of a misleading `$0`.
+- **Noticed, not pursued - real but not demonstrably live**:
+  `strategy.StrategicPlanner.apply_reallocations()` mutates
+  `DepartmentBudget.allocated` on both the donor and recipient department
+  directly, without taking `BudgetManager._lock` first - every other
+  mutator in `budgets.py` (`allocate`/`ensure_allocated`/`request_expense`/
+  `reserve_funds`/`confirm_reservation`/`cancel_reservation`) does. Its
+  only real caller today is `main_v2.py`'s `rebalance` CLI command, a
+  single synchronous invocation with no concurrent thread in the same
+  process to race against - so there is no production repro, only a
+  synthetic one (two threads calling `apply_reallocations()`/`allocate()`
+  concurrently through the real class). Worth a defensive fix if a future
+  session adds a web route or any other concurrent caller for
+  reallocation; not worth one on a hypothetical alone, per this project's
+  "do not fix what you have not demonstrated" rule.
+- All standing policy-question items from checkpoints 42-134's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split, `rank_candidate()`'s
+  `workload_factor` ranking-quality note, the negation-handling residual
+  limits (by design, per checkpoint 97/98), `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note,
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer, whether
+  `OrganizationDecisionMaker` should be wired up or retired, `data/tasks.lock`
+  (not yet `.gitignore`d, not decided unilaterally), and the unconfirmed
+  `gpt-4-turbo` shutdown-date claim - unchanged, still open.
+- Next session's research slice should be slice 3 (agent frameworks) per
+  the rotation - re-derive against the full six-slice table before
+  relying on this note.
+
+### Files Modified
+- `main_v2.py` - `budget_expenses()` now formats each ledger line with
+  `performance._format_amount()` instead of a bare 2-decimal f-string.
+- `static/dashboard.html` - `loadBudgetExpenses()`'s per-entry amount now
+  uses the same sub-$1-aware ternary `loadReport()`'s category bars do.
+- `tests/test_expense_ledger_sub_dollar_precision.py` - new, 6 tests.
+- `RESEARCH_LOG.md` - 2026-12-23 slice 2 re-check entry.
+
+---
+
 # Daily Progress Report - December 22, 2026
 
 ## 🐛 CHECKPOINT 134: A WORKFLOW STEP'S DECLINED TOKEN CHARGE PRINTED THE SAME DOLLAR FIGURE AS ONE THAT WAS ACTUALLY BILLED - IN BOTH THE CLI AND THE DASHBOARD

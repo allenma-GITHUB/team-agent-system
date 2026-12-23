@@ -938,8 +938,16 @@ async function loadBudgetExpenses() {
   if (panel.hidden) return;
 
   const note = data.note ? `<div class="muted" style="font-size:12px;">${escapeHtml(data.note)}</div>` : "";
+  // e.amount >= 1 ? money : moneyPrecise - same convention loadReport()'s
+  // Spend By Category bars already use (checkpoint 68), applied here for
+  // the first time: an individual llm_tokens ExpenseRecord is routinely
+  // sub-$1 at this system's placeholder $0.00001/token rate, and this
+  // ledger mixes those with much larger labor/workflow_step entries in the
+  // same list. Unconditional money() (0 decimal places) rounded a real,
+  // genuinely-charged $0.0001 down to "$0" - indistinguishable from no
+  // charge at all, confirmed live via the real loadBudgetExpenses() source.
   $("#expense-list").innerHTML = note + expenses.map(e => `<div class="workflow-card">
-    <div><strong>${escapeHtml(e.department)}</strong> ${escapeHtml(e.category)}: ${money(e.amount)} <span class="muted" style="font-size:12px;">(${escapeHtml(e.timestamp)})</span></div>
+    <div><strong>${escapeHtml(e.department)}</strong> ${escapeHtml(e.category)}: ${e.amount >= 1 ? money(e.amount) : moneyPrecise(e.amount)} <span class="muted" style="font-size:12px;">(${escapeHtml(e.timestamp)})</span></div>
     <div class="muted" style="font-size:12px;">agent=${escapeHtml(e.agent_id || "-")} task=${escapeHtml(e.task_id || "-")}${e.description ? " - " + escapeHtml(e.description) : ""}</div>
   </div>`).join("");
 }

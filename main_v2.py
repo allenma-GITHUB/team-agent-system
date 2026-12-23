@@ -16,7 +16,7 @@ from task_executor_v2 import TaskExecutor
 from departments import DepartmentManager
 from core import EventBus
 from budgets import budget_manager, capacity_manager
-from performance import analytics
+from performance import analytics, _format_amount
 from workflows import workflow_engine, create_feature_request_workflow, create_bug_fix_workflow
 from strategy import strategic_planner
 from visualization import render_bar
@@ -548,8 +548,17 @@ def budget_expenses(department=None):
         who = e.agent_id or "-"
         task = e.task_id or "-"
         desc = f" - {e.description}" if e.description else ""
+        # _format_amount(), not a bare f"${e.amount:,.2f}" - an individual
+        # llm_tokens ExpenseRecord is routinely sub-$1 at this system's
+        # placeholder $0.00001/token rate (see _charge_token_cost()), and
+        # this ledger mixes those with much larger labor/workflow_step
+        # entries in the same list. 2-decimal formatting rounds a real,
+        # genuinely-charged $0.0001 down to "$0.00" - indistinguishable from
+        # no charge at all, the same "convenient fiction" checkpoint 68
+        # already fixed for the Spend By Category rollup this ledger sits
+        # alongside, just never swept to this sibling view when it shipped.
         print(f"  {e.timestamp}  {e.department:<12} {e.category:<14} "
-              f"${e.amount:,.2f}  agent={who} task={task}{desc}")
+              f"{_format_amount(e.amount)}  agent={who} task={task}{desc}")
 
 
 def init_workflows():

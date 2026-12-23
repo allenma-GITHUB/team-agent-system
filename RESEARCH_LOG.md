@@ -18,6 +18,42 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-23 — Slice 2 re-check: MCP spec changes (NO DATED RELEASE SINCE LAST CHECK, VERDICT UNCHANGED)
+
+Per checkpoint 134's Next Steps, slice 2 (MCP spec changes, last checked
+2026-12-16) was due. Checked the official spec's changelog pages directly
+rather than from memory.
+
+- **No new dated release.** The latest dated core revision is still
+  `2026-07-28` - a Microsoft MCP Azure security guide (read directly, not
+  a search snippet) confirms no newer dated revision or release candidate
+  exists as of 2026-11-26. That `2026-07-28` release's own headline
+  changes (every result carrying a `resultType` field, several features
+  reclassified as deprecated, dropping the protocol-level session) are
+  unchanged from whenever this project last looked at them.
+- **One draft-only change.** The same guide lists a 2026-11-06 draft
+  change restoring an optional `_meta` field on several message types -
+  explicitly draft-only, outside any dated core release, so it binds
+  nothing yet.
+- **Next targets**: `2027-03-30` and `2027-09-28`, per the same source.
+
+No change to this project's standing answer. "Exposing this system as an
+MCP server" stays a candidate worth revisiting once there's a concrete
+reason to, not a need - nothing in either item above touches the
+stdlib-only, zero-dependency constraint, and nothing here is itself
+actionable without first deciding to build an MCP server at all, which is
+a scope decision for the owner, not something this slice licenses on its
+own.
+
+**No code change. No dependency change.** Re-ran the full six-slice table
+after this check: 2 (12-23, this entry) is now freshest; slice 3 (agent
+frameworks, last checked 12-17) is the next-oldest for a future session to
+re-derive and confirm before relying on this note.
+
+Sources: [MCP specification changelog (2026-07-28)](https://modelcontextprotocol.io/specification/2026-07-28/changelog), [MCP draft changelog](https://modelcontextprotocol.io/specification/draft/changelog), [Microsoft MCP Azure security guide - What's new](https://microsoft.github.io/mcp-azure-security-guide/whats-new/)
+
+---
+
 ## 2026-12-22 — Slice 4 re-check: Temporal / durable execution (TWO ITEMS FOUND, VERDICT UNCHANGED)
 
 Per the rotation (checkpoint 133 named slice 4, last checked 2026-12-15, as
