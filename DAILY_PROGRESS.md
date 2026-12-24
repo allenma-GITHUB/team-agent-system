@@ -1,3 +1,184 @@
+# Daily Progress Report - December 24, 2026
+
+## 🐛 CHECKPOINT 136: THE TASKS LIST ENDPOINT/TABLE SHOWED A DECLINED TOKEN CHARGE THE SAME WAY IT SHOWS A REAL ONE
+
+### The scheduled Routine's stored prompt is still drifted - flagged a third time, still not fixable from inside a session
+
+Same gap checkpoints 134 and 135 already flagged: this session's fired
+prompt was again the generic, non-project-specific template (`ROADMAP.md`,
+"Phase 1 (Agent Specialization)" language) rather than
+`DAILY_ROUTINE_PROMPT.md`. Per `CLAUDE.md`'s own instruction ("if they
+drift, this file is the intent and the Routine is what actually runs"),
+this session again followed `DAILY_ROUTINE_PROMPT.md`/`CLAUDE.md`'s real
+methodology instead, continuing checkpoint numbering from 135. Raised to
+the owner directly this time (push notification), not just recorded here
+a third time with no escalation - two prior in-checkpoint flags clearly
+haven't been enough to get the Routine's stored prompt re-pasted.
+
+### Research first (slice 3, agent frameworks - per the rotation)
+
+Per checkpoint 135's own Next Steps, slice 3 (agent frameworks that model
+an org - departments, budgets, capacity) was next. Found the first
+genuinely close candidate this rotation has turned up: **SynthOrg**
+(`github.com/aureliolo/synthorg`) - a Python framework with YAML-defined
+departments, budget tracking, and a cost ceiling. But archived by its own
+owner (2026-09-03), self-described "pre-alpha, and not yet fully
+working" with no run ever producing an assembled deliverable, BSL 1.1
+licensed (source-available, not open source), and dependency-heavy
+(LiteLLM, Pydantic, Litestar, Postgres, NATS, Docker, React) - the
+opposite of this project's zero-dependency constraint. Full writeup,
+plus three research papers/benchmarks (OrgForge, OfficeTown, ORGWorld)
+that aren't frameworks to adopt, in `RESEARCH_LOG.md`'s 2026-12-24 entry.
+Standing answer unchanged: no dependency added, no code change from this
+slice.
+
+### Swept for a fresh defect via a focused audit, not a blind re-read of everything
+
+Per CLAUDE.md's "prove the defect before fixing it" rule, rather than
+re-reading every module cold (checkpoints 134/135 already did two broad
+sweeps that came back clean), this session's audit was pointed at the
+seam those sweeps explicitly named as least-covered: sites that mirror an
+already-fixed disclosure field but might have a sibling nobody re-checked.
+`visualization.py`, `web_server.py`'s non-task routes, and `core.py`'s
+registry read paths beyond checkpoint 130 all came back clean on that
+basis.
+
+### 🔎 Confirmed live before writing a fix
+
+`web_server.py`'s `_task_summary()` - the function behind `/api/tasks`,
+the data source for `dashboard.html`'s Tasks list table - pulls
+`quality_score` and `token_cost` up from a task's `result` dict to the
+list-row level, but never pulled `token_cost_charged`. This is the third
+sibling of the exact bug family checkpoints 45/134/135 already fixed at
+the *detail* level (`show_task()`/`renderTaskDetail()`) and the
+*workflow-step* level (`workflow_status()`/`loadWorkflows()`): a task's
+token charge is billed separately from its labor charge, after the LLM
+call returns, and can be declined even though the task genuinely ran and
+scored well - but the Tasks **list** row, read by `loadTasks()` to build
+the one-line `★<score> · $<cost>` badge every row shows without a
+click-through, never got the same check.
+
+Confirmed live via a real, unmodified `submit`/`process` cycle through
+the actual HTTP API (no mocked executor), draining the `research`
+department's budget to exactly its real, measured labor cost (not an
+assumed number) so the labor charge lands but the token charge cannot:
+
+```
+fully-funded run:   token_cost=0.00126  token_cost_charged=True
+measured labor_cost=210.0
+budget-starved run: status=completed  token_cost=0.00126  token_cost_charged=False
+                     token_budget_note='Insufficient budget: $0.00 requested, $0.00 available'
+
+/api/tasks row (pre-fix): {..., 'quality_score': 4.0, 'token_cost': 0.00126}
+```
+
+The starved task genuinely completed, scored 4.0, and really had its
+$0.00126 token charge refused - but its `/api/tasks` row carried no
+`token_cost_charged` key at all, rendering byte-for-byte identical to a
+task whose $0.00126 was actually billed. `dashboard.html`'s `loadTasks()`
+had the matching gap: its `resultBadge` logic checked
+`t.quality_score`/`t.token_cost` but never `t.token_cost_charged`.
+
+### 🔧 Fix
+
+**`web_server.py`**'s `_task_summary()`: now also carries
+`token_cost_charged`/`token_budget_note` when present in `result`, by key
+presence - same convention the function's own docstring already documents
+for `quality_score`/`token_cost` (checkpoint 104).
+
+**`static/dashboard.html`**'s `loadTasks()`: `resultBadge` now appends a
+`[NOT CHARGED]` marker (wrapped in the existing `.not-charged` span
+`renderTaskDetail()`/`loadWorkflows()` already use) when
+`t.token_cost_charged === false` - strict-False, not mere falsiness, so a
+task that never executed (no key at all) still renders `—`.
+
+### Behavior change: no - disclosure only
+
+No charge, no budget mutation, no field in the persisted JSON changes. A
+charged task's list row is identical to before. The only observable
+difference: a list row whose token charge was genuinely declined now
+shows `[NOT CHARGED]` instead of looking the same as a billed one. The
+detail view and workflow view were already correct; this closes the one
+remaining sibling.
+
+### 🧪 Validation
+
+Two new tests added to `tests/test_web_server.py` (extending its existing
+`RunningServer`-backed suite rather than a new file, since this closes a
+gap in exactly the endpoint that file already covers end-to-end):
+1. `test_task_list_endpoint_discloses_a_declined_token_charge` - drives
+   the real HTTP API twice against the real `research` department budget:
+   once amply funded (to measure the real labor cost rather than assume
+   one), once reset to exactly that measured amount so the token charge is
+   necessarily declined. Asserts the starved task's `/api/tasks` row
+   carries `token_cost_charged: False` and the same `token_budget_note`
+   the detail endpoint shows, and that the fully-funded task's own row
+   carries `token_cost_charged: True` (not merely absent) - pinning the
+   key-presence-not-truthiness convention on both sides.
+2. `test_dashboard_html_task_list_row_discloses_not_charged` - pins the
+   real `loadTasks()` source checks `t.token_cost_charged` with a strict
+   `=== false` comparison and uses the existing `.not-charged` CSS class,
+   not a new one.
+
+`python3 -m py_compile` clean on `web_server.py`. `tests/test_web_server.py`
+run twice back-to-back, all 38 of its tests passing both times (including
+the two new ones). Full `tests/test_*.py` suite - 118 files, unchanged
+count since this session added tests to an existing file rather than a
+new one - twice back-to-back, zero failures.
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised three
+  times now**: the "Team Agent System Daily Improvement" Routine's stored
+  prompt (on claude.ai) is still drifted from `DAILY_ROUTINE_PROMPT.md` as
+  of this session. Checkpoints 134 and 135 already asked for the current
+  `DAILY_ROUTINE_PROMPT.md` content to be re-pasted into the Routine's
+  settings; this session's fired prompt shows that still hasn't happened.
+  Raised via push notification this time, not just in this checkpoint.
+- **Closed this session**: the Tasks list endpoint/table (`/api/tasks`,
+  `dashboard.html`'s Tasks table) now discloses a declined token charge
+  the same way the detail view and the workflow view already do.
+- **New research lead, ruled out with reasons** (see `RESEARCH_LOG.md`):
+  SynthOrg - archived, pre-alpha, BSL-licensed, dependency-heavy. Worth
+  remembering if it ever reaches a real release under a different
+  license, not worth tracking closely until then.
+- All standing policy-question items from checkpoints 42-135's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `web_server.py`'s
+  `_task_summary()` list/detail split (now narrower: the money/charge
+  fields are unified, the full-result-vs-summary split itself is still
+  intentional and unchanged), `rank_candidate()`'s `workload_factor`
+  ranking-quality note, the negation-handling residual limits (by design,
+  per checkpoint 97/98), `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, `task_executor_v2.py`'s dead
+  `quality_score = 0.0` initializer, whether `OrganizationDecisionMaker`
+  should be wired up or retired, `data/tasks.lock` (not yet
+  `.gitignore`d, not decided unilaterally), `strategy.py`'s
+  `apply_reallocations()` missing `BudgetManager._lock` (real but no live
+  concurrent caller - checkpoint 135's own note), and the unconfirmed
+  `gpt-4-turbo` shutdown-date claim - unchanged, still open.
+- Next session's research slice should be slice 4 (durable execution /
+  persistence) per the rotation - re-derive against the full six-slice
+  table before relying on this note.
+
+### Files Modified
+- `web_server.py` - `_task_summary()` now also carries
+  `token_cost_charged`/`token_budget_note` when present, matching its own
+  key-presence convention for `quality_score`/`token_cost`.
+- `static/dashboard.html` - `loadTasks()`'s `resultBadge` now appends a
+  `[NOT CHARGED]` marker when `token_cost_charged === false`.
+- `tests/test_web_server.py` - two new tests (37, 38 in its own numbering).
+- `RESEARCH_LOG.md` - 2026-12-24 slice 3 re-check entry.
+
+---
+
 # Daily Progress Report - December 23, 2026
 
 ## 🐛 CHECKPOINT 135: A REAL, GENUINELY-CHARGED SUB-$1 EXPENSE PRINTED AS "$0" IN THE EXPENSE LEDGER - CLI AND DASHBOARD BOTH

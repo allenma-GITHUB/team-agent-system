@@ -1270,6 +1270,108 @@ def test_dashboard_html_wires_up_the_expense_panel():
         assert "loadBudgetExpenses()" in body.split("async function refreshAll")[-1].split("}")[0]
 
 
+def test_task_list_endpoint_discloses_a_declined_token_charge():
+    """Checkpoint 136: a task's token charge is billed separately from its
+    labor charge (task_executor_v2.py's _charge_token_cost(), after the LLM
+    call returns) and can be declined even though the task genuinely ran
+    and scored well - main_v2.show_task()/renderTaskDetail() and
+    workflow_status()/loadWorkflows() all already disclose this with a
+    `[NOT CHARGED: ...]` note (checkpoints 45/134/135), but
+    web_server._task_summary() - the function behind /api/tasks, the Tasks
+    *list* table's own data source - pulled `quality_score`/`token_cost` up
+    to the row but never `token_cost_charged`, so a declined charge and a
+    real one rendered byte-for-byte the same badge.
+
+    "research" is used nowhere else in this file as a real submit target
+    (see test 17's own docstring for why that matters with these shared
+    singletons), so draining its budget here can't starve another test.
+    The exact labor cost is measured from a first, amply-funded run rather
+    than assumed, then the department is reset to hold exactly that much -
+    enough for the labor charge, nothing left for the (necessarily
+    positive) token charge."""
+    print_section("37. GET /api/tasks Discloses A Declined Token Charge")
+
+    with RunningServer() as server:
+        description = "Research customer churn patterns in the data"
+
+        budget_manager.allocate("research", 1_000_000)
+        spent_before = budget_manager.get_budget("research").spent
+        status, created = server.post("/api/submit", {"description": description, "department": "research"})
+        assert status == 201
+        server.post("/api/process", {})
+        funded_task_id = created["task"]["id"]
+
+        status, funded_task = server.get(f"/api/tasks/{funded_task_id}")
+        funded_result = funded_task["result"]
+        print(f"  fully-funded run: token_cost={funded_result['token_cost']} "
+              f"token_cost_charged={funded_result['token_cost_charged']}")
+        assert funded_result["token_cost_charged"] is True, "sanity: this run's own charge must have landed"
+
+        spent_after = budget_manager.get_budget("research").spent
+        labor_cost = (spent_after - spent_before) - funded_result["token_cost"]
+        assert labor_cost > 0, "sanity: a real task must have a nonzero labor charge"
+        print(f"  measured labor_cost={labor_cost}")
+
+        # Reset to exactly the measured labor cost - enough for the labor
+        # charge, nothing left for the token charge.
+        budget_manager.allocate("research", labor_cost)
+        status, created2 = server.post("/api/submit", {"description": description, "department": "research"})
+        assert status == 201
+        server.post("/api/process", {})
+        starved_task_id = created2["task"]["id"]
+
+        status, starved_task = server.get(f"/api/tasks/{starved_task_id}")
+        starved_result = starved_task["result"]
+        print(f"  budget-starved run: status={starved_task['status']} "
+              f"token_cost={starved_result.get('token_cost')} "
+              f"token_cost_charged={starved_result.get('token_cost_charged')}")
+        assert starved_task["status"] == "completed", "the work itself must still have happened"
+        assert starved_result["token_cost_charged"] is False, (
+            "sanity: the repro must actually produce a declined token charge"
+        )
+        assert starved_result.get("token_budget_note")
+
+        # The gap this checkpoint closes: the list endpoint must carry the
+        # same disclosure the detail endpoint already has, not just the bare
+        # token_cost figure.
+        status, tasks = server.get("/api/tasks")
+        starved_summary = next(t for t in tasks if t["id"] == starved_task_id)
+        print(f"  /api/tasks row: {starved_summary}")
+        assert starved_summary["token_cost"] == starved_result["token_cost"]
+        assert starved_summary["token_cost_charged"] is False
+        assert starved_summary["token_budget_note"] == starved_result["token_budget_note"]
+
+        # And the fully-funded task's own row must NOT look starved - a
+        # charged task carries token_cost_charged: True, not merely absent,
+        # so the frontend can tell "billed" apart from "never computed" by
+        # the same key-presence convention _task_summary()'s docstring
+        # already documents for quality_score/token_cost.
+        funded_summary = next(t for t in tasks if t["id"] == funded_task_id)
+        assert funded_summary["token_cost_charged"] is True
+
+
+def test_dashboard_html_task_list_row_discloses_not_charged():
+    """Pins the frontend half of the fix the test above proves at the API
+    layer: the Tasks list row's resultBadge now checks
+    `t.token_cost_charged === false` (the same strict-False check, not mere
+    falsiness, every sibling [NOT CHARGED] site already uses) and appends
+    the same `.not-charged` marker renderTaskDetail()/loadWorkflows() use
+    for their own cost figures."""
+    print_section("38. Dashboard HTML's Task List Row Discloses A Declined Charge")
+
+    with RunningServer() as server:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/", timeout=10) as resp:
+            body = resp.read().decode("utf-8")
+
+        load_tasks_section = body.split("async function loadTasks")[-1].split("async function openTaskDetail")[0]
+        assert "t.token_cost_charged" in load_tasks_section
+        assert "=== false" in load_tasks_section, (
+            "must check strict False, not truthiness - a charged task has "
+            "token_cost_charged: True, and an unexecuted one has no key at all"
+        )
+        assert '"not-charged"' in load_tasks_section
+
+
 def main():
     print("\n" + "=" * 60)
     print("  WEB DASHBOARD (web_server.py) REGRESSION TESTS")
@@ -1313,6 +1415,8 @@ def main():
         test_dashboard_html_escapes_recommendation_fields()
         test_budget_expenses_endpoint_exposes_a_real_recorded_expense()
         test_dashboard_html_wires_up_the_expense_panel()
+        test_task_list_endpoint_discloses_a_declined_token_charge()
+        test_dashboard_html_task_list_row_discloses_not_charged()
 
     print("\n" + "=" * 60)
     print("  [OK] All web dashboard tests passed!")

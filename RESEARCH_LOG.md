@@ -18,6 +18,60 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-24 — Slice 3 re-check: agent frameworks (ONE CANDIDATE FOUND, ARCHIVED/PRE-ALPHA - VERDICT UNCHANGED)
+
+Per checkpoint 135's Next Steps, slice 3 (agent frameworks modeling an org -
+departments, budgets, capacity - last checked 2026-12-17) was due.
+
+Searched "AI agent framework models organization departments budgets
+capacity simulation December 2026". Found one genuine candidate plus
+several research papers/benchmarks that are not frameworks to adopt:
+
+- **SynthOrg** (`github.com/aureliolo/synthorg`) is the first hit in this
+  rotation's history to actually name departments, budgets, and per-agent/
+  per-project cost tracking the way this standing search has been looking
+  for. Checked directly rather than from the search snippet: it's a
+  Python framework that decomposes a software objective into units built
+  by agents in parallel, with company structure defined in YAML (roles,
+  departments, oversight modes), budget tracking, a cost forecast, and a
+  hard cost ceiling that parks a run. But - **archived by its own owner on
+  2026-09-03** (read-only since), self-described as "pre-alpha, and not
+  yet fully working," with the README itself saying no run has yet
+  produced an assembled deliverable. License is **Business Source License
+  1.1** (converts to Apache 2.0 on a future Change Date) - source-available,
+  not open source, and the free-production-use carve-out is capped at
+  fewer than 500 employees/contractors. Dependencies are heavy and the
+  opposite of this project's constraint: LiteLLM, Pydantic v2, Litestar,
+  React 19, yoyo-migrations, NATS JetStream, PostgreSQL (pgvector), Docker,
+  the D2 CLI. 11 stars, 4 forks. Also explicitly does NOT model capacity
+  the way this project does - "nothing caps how many initiatives are
+  active together" per its own docs.
+- **OrgForge** (arXiv 2603.14997), **OfficeTown** (arXiv 2610.23194), and
+  **ORGWorld** (arXiv 2612.04464) are research papers/benchmarks, not
+  frameworks meant to be adopted - OrgForge generates synthetic corporate
+  corpora, OfficeTown builds a generated org from a text description for
+  agent-intelligence research, and ORGWorld is a benchmark (seven
+  departments, 15 employees, "can an agent handle a full workday") rather
+  than something with an API surface to depend on.
+
+**Verdict unchanged.** Even setting the zero-dependency rule aside for a
+moment, SynthOrg wouldn't clear this project's own bar on its current
+merits alone: archived, admittedly non-functional, and BSL-licensed. The
+standing answer - "no framework exists yet that models an org the way
+this project does, in a form worth adopting" - still holds, but this is
+the first time the rotation found something close enough in shape to be
+worth naming and ruling out explicitly rather than reporting a flat "no."
+
+**No code change. No dependency change.** Full six-slice table after this
+check: 3 (12-24, this entry) is now freshest; 4 (durable execution,
+12-22) is next-oldest, followed by 5 (observability) and 6 (security) -
+re-derive against the full table before relying on this note, per the
+rotation's own discipline.
+
+Sources: [SynthOrg](https://github.com/aureliolo/synthorg), [OrgForge (arXiv:2603.14997)](https://arxiv.org/pdf/2603.14997), [OfficeTown (arXiv:2610.23194)](https://arxiv.org/pdf/2610.23194), [ORGWorld (arXiv:2612.04464)](https://arxiv.org/pdf/2612.04464)
+
+---
+
 ## 2026-12-23 — Slice 2 re-check: MCP spec changes (NO DATED RELEASE SINCE LAST CHECK, VERDICT UNCHANGED)
 
 Per checkpoint 134's Next Steps, slice 2 (MCP spec changes, last checked

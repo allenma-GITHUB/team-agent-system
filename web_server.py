@@ -66,13 +66,25 @@ def _task_summary(task: dict) -> dict:
     token was spent) still has the key in `result`, genuinely computed, and
     must be told apart from a task that never got far enough to compute it
     at all - the same falsy-zero shape checkpoints 99/100/103 each fixed
-    elsewhere, caught here too (checkpoint 104)."""
+    elsewhere, caught here too (checkpoint 104).
+
+    Also carries `token_cost_charged`/`token_budget_note` when present, for
+    the same reason `show_task()`/`renderTaskDetail()` and `workflow_status()`/
+    `loadWorkflows()` already disclose them (checkpoints 45/134): a task's
+    token charge is billed separately from its labor charge and can be
+    declined even though the task genuinely ran and scored well, and a list
+    row showing `token_cost` with no charged flag is indistinguishable from
+    one that was actually billed (checkpoint 136)."""
     summary = {k: v for k, v in task.items() if k != "result"}
     result = task.get("result") or {}
     if "quality_score" in result:
         summary["quality_score"] = result["quality_score"]
     if "token_cost" in result:
         summary["token_cost"] = result["token_cost"]
+    if "token_cost_charged" in result:
+        summary["token_cost_charged"] = result["token_cost_charged"]
+    if result.get("token_budget_note"):
+        summary["token_budget_note"] = result["token_budget_note"]
     return summary
 
 
