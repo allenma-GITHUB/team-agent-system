@@ -105,6 +105,11 @@ def test_execute_reports_escalated_status_when_budget_denied():
     executor, budgets = _isolated_executor("execute")
     budgets.allocate("droughtdept", 100)  # tiny budget, easily exhausted
     budgets.get_budget("droughtdept").spent = 100  # fully drained already
+    # Persisted explicitly: executor.execute() below goes through
+    # BudgetManager mutators that now reload fresh from disk before they
+    # run (see budgets.py's cross-process-lock fix), which would discard
+    # this poke before it ever reached the affordability check.
+    budgets.save()
 
     result = executor.execute("droughtdept", "do something", estimated_hours=1.0)
     print(f"  result: status={result.get('status')!r} approved={result.get('approved')!r}")

@@ -187,7 +187,12 @@ def test_period_rollover_resets_spend_but_not_reservations():
 
     # Backdate the period's start past its 30-day length, simulating real
     # time having passed between runs (there is no clock to fast-forward).
+    # Persisted explicitly: BudgetManager's mutating methods now reload
+    # fresh from disk before they touch any department (see budgets.py's
+    # _locked() docstring), so a poke that only ever lived in this
+    # in-memory object would vanish the moment another mutator ran.
     budget.period_start = (datetime.utcnow() - timedelta(days=31)).isoformat()
+    budgets.save()
     assert budget.period_elapsed()
 
     rolled = budgets.get_budget("marketing")
@@ -298,11 +303,17 @@ def test_rollover_history_reads_back_recorded_rollovers():
 
     eng = budgets.allocate("engineering", 5000, period="daily")
     budgets.request_expense("engineering", 4000, category="labor")
+    # Persisted explicitly, same reason as test 6 above: allocate("sales",
+    # ...) below is itself a mutator that reloads every department fresh
+    # from disk before it runs, which would otherwise wipe this poke
+    # before sales' own backdate even happens.
     eng.period_start = (datetime.utcnow() - timedelta(days=5)).isoformat()
+    budgets.save()
 
     sales = budgets.allocate("sales", 3000, period="daily")
     budgets.request_expense("sales", 1000, category="labor")
     sales.period_start = (datetime.utcnow() - timedelta(days=2)).isoformat()
+    budgets.save()
 
     # Nothing has called get_budget()/organization_summary() yet - both
     # rollovers are still overdue and unrecorded on disk.

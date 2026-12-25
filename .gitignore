@@ -39,3 +39,12 @@ data/traces/
 # untracked noise in `git status` after each suite run and eventually get
 # swept into a commit by a stray `git add -A`.
 data/test_*.json
+# Same reason, one suffix over: BudgetManager's cross-process lock (see
+# budgets.py's _locked()) derives a *.lock file from each test's own
+# data_file path, so every isolated data/test_*.json fixture now has a
+# sibling data/test_*.lock. The real data/budgets.lock this same fix adds
+# alongside data/budgets.json is deliberately left untracked-but-not-
+# ignored here, matching data/tasks.lock's own standing, not-yet-decided
+# status (see DAILY_PROGRESS.md) - only the test-fixture shape is
+# unambiguous enough to settle unilaterally.
+data/test_*.lock

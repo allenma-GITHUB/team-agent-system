@@ -87,9 +87,14 @@ def test_budget_manager_save_does_not_corrupt_under_concurrent_load():
         bm.allocate(f"dept_{d}", 10_000_000)
 
     # Pad the shared expense_log so each save() has real work to do -
-    # widens the window a pre-fix save() would have raced in.
+    # widens the window a pre-fix save() would have raced in. Persisted
+    # with an explicit save(): request_expense() below is a mutator and
+    # now reloads fresh from disk before each of its 180 threaded calls
+    # (see budgets.py's cross-process-lock fix), so unsaved padding would
+    # simply vanish the moment the first worker thread ran.
     for _ in range(4000):
         bm.expense_log.append(ExpenseRecord(department="dept_0", amount=1.0, category="pad", description="x" * 200))
+    bm.save()
 
     def worker(i):
         bm.request_expense(f"dept_{i % n_depts}", 1.0, "test", description="race-test")

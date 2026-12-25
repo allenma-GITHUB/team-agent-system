@@ -1,3 +1,309 @@
+# Daily Progress Report - December 25, 2026
+
+## 🐛 CHECKPOINT 137: BUDGETMANAGER HAD NO CROSS-PROCESS LOCK AT ALL - THE CLI AND THE DASHBOARD CORRUPTED AND LOST EACH OTHER'S SPEND
+
+### The scheduled Routine's stored prompt is still drifted - flagged a fourth time
+
+Same gap checkpoints 134-136 already flagged, escalated again this
+session: this session's fired prompt was once more the generic,
+non-project-specific template (`ROADMAP.md`, "Phase 1 (Agent
+Specialization)" language) rather than `DAILY_ROUTINE_PROMPT.md`. Per
+`CLAUDE.md`'s own instruction ("if they drift, this file is the intent
+and the Routine is what actually runs"), this session again followed
+`DAILY_ROUTINE_PROMPT.md`/`CLAUDE.md`'s real methodology instead,
+continuing checkpoint numbering from 136. Three prior checkpoints
+recording this (134, 135, 136) and one prior push notification (136)
+have not produced a re-paste of the Routine's stored prompt - raised to
+the owner again this session.
+
+### Research first (slice 5, observability - re-derived the rotation, not just trusted checkpoint 136's forward pointer)
+
+Checkpoint 136's own Next Steps named slice 4 (durable execution) as
+next, but said explicitly to "re-derive against the full six-slice table
+before relying on this note." Doing that: slice 1 last checked 12-21,
+slice 2 12-23, slice 3 12-24 (checkpoint 136 itself), slice 4 12-22,
+slice 5 12-18, slice 6 12-20 - slice 5 (12-18, 7 days stale) is the
+genuinely oldest, not slice 4 (3 days stale). This matches the fixed
+3→5→6→1→4→2 cycle visible in `RESEARCH_LOG.md`'s own date table, which
+checkpoint 136's note should have followed but didn't. (An initial,
+wasted search into slice 4 - Temporal/Restate - was dropped once this
+recount caught it; not included as this session's research entry.)
+
+**Finding: OTel GenAI semantic conventions remain Development/
+Experimental, not Stable**, same verdict as the 12-18 check. The
+official `opentelemetry.io` GenAI spec pages (inference spans, OpenAI
+operations, agent spans) all still read Status: Development; no public
+stabilization timeline found. **Langfuse: no new license or product
+news since the ClickHouse acquisition** (announced 2026-01-16, already
+on record) - still MIT-licensed outside its `/ee` enterprise folder, a
+third-party page from 2026-10-18 confirms the copyright holder in the
+license file now reads "ClickHouse, Inc." with no license text change,
+and a 2026-09 comparison piece quotes Langfuse itself stating no planned
+licensing changes. **Verdict unchanged**: this project has zero
+OpenTelemetry instrumentation and the zero-dependency constraint rules
+out adopting either SDK regardless; naming-vocabulary-only value stays a
+watch item. No code change, no dependency change. Full writeup in
+`RESEARCH_LOG.md`'s 2026-12-25 entry. Slice 6 (security advisories, last
+checked 12-20) is next in rotation.
+
+### 🔎 Confirmed live before writing a fix - the real problem was bigger than checkpoint 135's dead end
+
+Checkpoint 135's Next Steps named a real-but-synthetic inconsistency in
+`strategy.py`'s `apply_reallocations()` (missing `BudgetManager._lock`)
+and explicitly declined to fix it: "its only production caller is a
+single-threaded CLI command with no concurrent caller in the same
+process, so there is no live repro to demonstrate." Checking that
+assessment turned up something much larger: **every mutating
+`BudgetManager`/`AgentRegistry`/`PerformanceAnalytics`/`WorkflowEngine`
+method only ever guards against concurrent *threads inside one process*
+(`threading.RLock`, fixed for threads at checkpoints 100-113) - none of
+the four has ever had any protection against two separate **processes**
+touching the same file.** `main_v2.py`'s own `_tasks_file_lock()`
+docstring says as much explicitly, in these classes' defense: it frames
+`threading.RLock` as sufficient for them because each is "guarded by a
+shared in-memory manager instance" - true only inside one process. But
+`README.md`'s own `serve` row documents the exact scenario that breaks
+that premise: `web_server.py` is meant to run as one long-lived process
+"reading and writing the exact same `data/*.json`" a separately invoked
+`main_v2.py` CLI command does, in **its own process**, with **its own,
+independently-stale in-memory `BudgetManager`** - `load()` is called
+exactly once, at construction, in all four classes, and never again.
+
+Confirmed live with two real `python3` subprocesses (not threads - see
+`tests/test_budget_cross_process_lock.py`), each with its own fresh
+`BudgetManager` on one shared `$10,000` "engineering" allocation, each
+calling `request_expense()` 50 times with zero coordination beyond what
+existed before this fix:
+
+```
+A: 50/50 accepted
+B: 50/50 accepted
+Traceback (most recent call last):
+  ...
+  json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+On-disk after both processes finished: spent=$5000.00 (expected $10000.00)
+expense_log entries on disk: 50 (expected 100)
+```
+
+Both of this bug family's classic shapes, live, not synthetic: one run's
+second process crashed outright reading a file the first process's
+`save()` had mid-write (`open(path, 'w')` truncates on open; a reader
+mid-write gets a torn/empty file), and a clean run still **silently lost
+exactly half the money** - each process's `save()` unconditionally
+overwrote the *entire* file with its own stale in-memory snapshot,
+discarding whatever the sibling process had already committed, with no
+error raised anywhere. This is squarely the scenario `README.md` tells a
+user is safe to do (`serve` + CLI together), reachable with nothing more
+exotic than running two ordinary commands from this project's own
+`QUICKSTART.md` at the same time. `strategy.py`'s original, narrower
+inconsistency is still true and still not independently demonstrable
+(not fixed separately; swept up by this fix's reload-under-lock path
+instead, since `apply_reallocations()` calls `get_budget()`/`save()`
+same as everything else).
+
+### 🔧 Fix - scoped to `budgets.py` only
+
+**`budgets.py`**: Added a cross-process `fcntl.flock` (POSIX-only, same
+documented platform assumption `main_v2.py`'s `_tasks_file_lock()`
+already made for `tasks.json`) via a new reentrant `BudgetManager._locked
+(reload=True)` context manager, replacing every `with self._lock:` in
+the class. Split deliberately in two:
+- The six methods that actually spend or move money (`allocate`,
+  `ensure_allocated`, `request_expense`, `reserve_funds`,
+  `confirm_reservation`, `cancel_reservation`) use the default
+  `reload=True`: take the flock, **reload fresh from disk**, then
+  mutate and save - so a read-modify-write of real money always starts
+  from the latest committed figure, not a copy this process has been
+  holding since it started.
+- The read-oriented methods (`get_budget`, `organization_summary`,
+  `expense_breakdown`, `recent_expenses`, `over_budget_departments`,
+  `rollover_history`) use `reload=False`: still take the flock (so a
+  rollover-triggered `save()` inside `_roll_if_due()` - reachable from
+  any of these - can never collide with a concurrent writer either),
+  but deliberately do **not** discard this process's own in-memory
+  state. This preserves this codebase's established "poke a
+  `DepartmentBudget` field directly, there is no clock to fast-forward"
+  test idiom (used in `test_budgets.py`, `test_rollover_recommendation.py`,
+  and others) - an earlier, unconditional-reload version of this fix
+  broke eleven existing tests by discarding exactly those pokes, which
+  is why the split exists instead of one blanket `reload=True`.
+`load()` itself now updates an already-known department's
+`DepartmentBudget` **in place** (`__dict__.update(...)`) rather than
+replacing the object, so a caller already holding a reference from an
+earlier `get_budget()`/`allocate()` call keeps seeing live data through
+it - the same reason the unconditional-reload draft broke those tests.
+The constructor's own initial load is now routed through `_locked()`
+too (was a bare `self.load()`), closing the identical torn-read crash
+at construction time that every other direct call used to have.
+
+**Left out on purpose, named rather than silently skipped**: this
+session's live repro and fix target `request_expense()`/money-mutation
+specifically. `AgentRegistry` (`agent_state.py`) and
+`PerformanceAnalytics`/`WorkflowEngine` (`performance.py`/`workflows.py`)
+have the identical single-`load()`-at-construction shape and are equally
+reachable from two separate processes (the dashboard and a CLI `workflow`
+command, for instance) - `README.md`'s `serve` row makes no distinction
+between the four. Not fixed this session: each needs its own live
+repro and its own care around which of its methods are safe to leave
+un-reloaded (the same read/write split this fix needed for `budgets.py`,
+worked out fresh against each class's own callers) rather than a
+mechanical copy-paste of this exact patch. Real, demonstrated risk for a
+future session, in priority order by how directly money moves through
+each: `workflows.py` (reservations/approvals are money, same as
+budgets.py) before `agent_state.py`/`performance.py` (workload counters
+and quality metrics - wrong, but not lost money).
+
+### Behavior change: yes, named explicitly, one direction only
+
+No change to any single-process CLI invocation or any single long-running
+`web_server.py` session used alone - that's what the whole existing test
+suite already covers and still passes, twice back-to-back. The change is
+additive safety for the specific case where two processes touch
+`data/budgets.json` at once: previously one of them silently won and the
+other's committed spend vanished with no trace; now both survive.
+**Read freshness across processes is still not guaranteed** and is named
+as such in `_locked()`'s own docstring: `get_budget()` called from two
+different long-lived processes can still disagree about a department's
+current `spent` until the next time either process actually writes
+through this file - only writes are now guaranteed correct, not every
+read. This is the honest, scoped limit of this fix, not an oversight.
+
+### 📁 New artifact: `data/budgets.lock`, a sibling of `data/tasks.lock`
+
+The flock needs a real file. Deliberately **not** added to `.gitignore`
+this session - `data/tasks.lock` itself has sat as a known, intentionally
+undecided item in this backlog since checkpoint 128 ("not yet
+`.gitignore`d, not decided unilaterally"), and `data/budgets.lock` is the
+identical kind of artifact; this session extended that same standing
+question rather than settling it alone. What *was* added to `.gitignore`
+this session, as a purely mechanical (non-policy) extension of the
+existing `data/test_*.json` rule: `data/test_*.lock`, the per-test-fixture
+sibling every isolated `BudgetManager(data_file=...)` instance in the test
+suite now derives - recreated by every run, same as the `.json` fixtures
+next to them, so the same "never commit, would just be untracked noise"
+reasoning applies without any new judgment call.
+
+### 🧪 Validation
+
+New file `tests/test_budget_cross_process_lock.py`:
+1. `test_two_processes_hammering_one_department_lose_nothing` - two real
+   `subprocess.Popen` child processes (not threads), run both
+   sequentially and then concurrently against one `$10,000` allocation;
+   asserts both survive without crashing, the file still parses, and the
+   final on-disk `spent`/`expense_log` length exactly match the number of
+   calls both processes together saw accepted (100/100 - the proven
+   failure mode lost exactly half).
+2. `test_read_only_methods_still_see_this_process_own_unsaved_pokes` -
+   pins the other half of the invariant: a direct, unsaved field edit
+   survives a later `get_budget()` call in the same process, and
+   `get_budget()` returns the *same object*, not a reload-replaced copy -
+   guards against a future session reintroducing the unconditional-reload
+   version of this fix that broke eleven tests during development.
+
+Three pre-existing tests needed a one-line update each, now that
+`budgets.py`'s six mutators reload fresh before they run: a direct,
+unsaved field poke (`period_start`/`spent`/a padded `expense_log`) made
+before calling one of those six methods on a *different* department (or
+in another thread) needs an explicit `.save()` first, or the poke is
+gone before the next reload - `test_budgets.py`'s rollover-history test
+(backdating two departments, with `allocate("sales", ...)` in between),
+`test_concurrent_save_file_race.py`'s padded `expense_log` (consumed by
+180 threads' `request_expense()` calls), and
+`test_task_escalation_visibility.py`'s drained-budget simulation (consumed
+by `executor.execute()`'s own budget check). All three now call `.save()`
+immediately after the direct poke, with a comment explaining why it's
+newly required; none changed what they assert.
+
+`python3 -m py_compile` clean on `budgets.py` and all touched test files.
+Full `tests/test_*.py` suite - 119 files (118 + this session's new one) -
+run twice back-to-back from a clean `git checkout`, zero failures.
+`tests/test_budget_cross_process_lock.py` itself run twice back-to-back.
+Exercised live through the real CLI and the real `web_server.py` together,
+exactly as `README.md`'s `serve` row describes: started `web_server.py`
+as its own background process in an isolated temp dir, submitted and
+processed a task through its HTTP API (`engineering` spent $210.00118),
+then - **while that server process was still running** - a separate
+`main_v2.py`-style CLI call allocated a new department and committed
+$1,234.56 to it directly against the same `data/budgets.json`, then the
+still-running server process was made to write again
+(`/api/process` on a second task). Final file on disk carried all three
+departments' independent commits (`engineering`, `cli_only_dept`,
+`design`) with nothing clobbered - the exact dual-use pattern `README.md`
+documents as supported, now actually safe.
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised a
+  fourth time**: the "Team Agent System Daily Improvement" Routine's
+  stored prompt (on claude.ai) is still drifted from
+  `DAILY_ROUTINE_PROMPT.md`. Checkpoints 134-136 already asked for the
+  current `DAILY_ROUTINE_PROMPT.md` content to be re-pasted into the
+  Routine's settings, and checkpoint 136 raised it via push notification;
+  this session's fired prompt shows it still hasn't happened. Raised via
+  push notification again this session.
+- **Closed this session**: `budgets.py`'s `BudgetManager` is now safe
+  against two separate OS processes (the CLI and `web_server.py`, or two
+  CLI invocations) touching `data/budgets.json` at once - no more torn
+  files, no more silently-lost spend, with read-across-processes
+  freshness named as the deliberate, remaining limit.
+- **Real, demonstrated risk for a future session** (not policy
+  questions - these are the same bug, unfixed, in three more classes):
+  `agent_state.py`'s `AgentRegistry`, `performance.py`'s
+  `PerformanceAnalytics`, and `workflows.py`'s `WorkflowEngine` all share
+  `budgets.py`'s pre-fix shape (one `load()` at construction, a
+  threading-only `RLock`, reachable from two separate processes per
+  `README.md`'s own `serve` row). `workflows.py` first - reservations and
+  approvals are real money, the same category this session just closed
+  for `budgets.py` - then `agent_state.py`/`performance.py`.
+- **New research lead, ruled out with reasons** (see `RESEARCH_LOG.md`):
+  nothing changed on OTel GenAI semconv stabilization or Langfuse's
+  license since the last check of each.
+- **Policy question, newly surfaced, left to the owner**: whether
+  `data/budgets.lock` (this session's new artifact) should be
+  `.gitignore`d - deliberately left exactly as undecided as
+  `data/tasks.lock` already was, not settled unilaterally here either.
+- All standing policy-question items from checkpoints 42-136's Next Steps
+  (token-cost rate, placeholder department heads, `must_approve_over_
+  100k`, `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note, the
+  negation-handling residual limits (by design, per checkpoint 97/98),
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer, whether
+  `OrganizationDecisionMaker` should be wired up or retired,
+  `data/tasks.lock` (still not `.gitignore`d, still not decided
+  unilaterally), `strategy.py`'s `apply_reallocations()`'s own narrower
+  missing-lock note (superseded in practice by this session's fix, since
+  it now reloads/saves through the same cross-process-safe path, but the
+  underlying "no live repro" framing stands for any future, unrelated
+  change to that method), and the unconfirmed `gpt-4-turbo` shutdown-date
+  claim - unchanged, still open.
+- Next session's research slice should be slice 6 (security advisories) -
+  re-derive against the full six-slice table before relying on this note.
+
+### Files Modified
+- `budgets.py` - `BudgetManager` gained a cross-process `fcntl.flock`
+  (`_locked(reload=...)`), reentrant and split by read/write; `load()`
+  updates existing `DepartmentBudget` objects in place instead of
+  replacing them; the constructor's initial load now goes through the
+  same lock.
+- `.gitignore` - added `data/test_*.lock`, the per-test-fixture sibling
+  of the existing `data/test_*.json` rule.
+- `tests/test_budget_cross_process_lock.py` - new: two real-subprocess
+  regression tests for this fix.
+- `tests/test_budgets.py`, `tests/test_concurrent_save_file_race.py`,
+  `tests/test_task_escalation_visibility.py` - one `.save()` line each,
+  after a direct field poke that now needs to be persisted to survive a
+  subsequent mutator's reload.
+- `RESEARCH_LOG.md` - 2026-12-25 slice 5 re-check entry.
+
+---
+
 # Daily Progress Report - December 24, 2026
 
 ## 🐛 CHECKPOINT 136: THE TASKS LIST ENDPOINT/TABLE SHOWED A DECLINED TOKEN CHARGE THE SAME WAY IT SHOWS A REAL ONE

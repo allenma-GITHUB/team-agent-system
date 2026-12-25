@@ -18,6 +18,63 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-25 — Slice 5 re-check: observability (OTel GenAI semconv + Langfuse, BOTH UNCHANGED)
+
+Checkpoint 136's Next Steps named slice 4 as next, but said explicitly to
+re-derive the rotation rather than trust that single forward pointer.
+Doing that: slice 1 last checked 12-21, slice 2 12-23, slice 3 12-24
+(checkpoint 136 itself), slice 4 12-22, slice 5 12-18, slice 6 12-20 -
+slice 5, at 7 days stale, is the genuinely oldest, not slice 4 (3 days).
+This matches the fixed 3→5→6→1→4→2 cycle already visible across this
+log's last several entries, which checkpoint 136's note should have
+followed but didn't. (An initial search into slice 4 - Temporal/Restate
+2026 news - was done before this recount caught the error; dropped
+rather than reported here, since it wasn't actually this session's
+assigned slice.)
+
+**OTel GenAI semantic conventions: still Development/Experimental, no
+change since the 2026-12-18 check.** `WebSearch` against the official
+`opentelemetry.io` GenAI pages: the overview page lists Status:
+Experimental; the inference-spans page is marked Development and states
+its transition plan will be updated before GenAI conventions are marked
+stable; the OpenAI-operations and agent-span pages are both also marked
+Development. No public stabilization timeline found. Secondary sources
+disagree with each other on finer points (one blog claims chat/embeddings
+conventions are "mature" while agent/tool-orchestration conventions
+aren't; a dev.to piece from mid-2026 says none of the registry entries
+were Stable as of July) but none claims Stable status for anything this
+project would consume, so the disagreement doesn't change the verdict
+either way.
+
+**Langfuse: no new license or product news since the last check.** The
+ClickHouse acquisition (announced 2026-01-16) is already on record from
+an earlier slice-5 entry; nothing newer surfaced. Confirmed still MIT-
+licensed outside the `/ee` (enterprise) folder - Langfuse's own press
+page lists MIT as the core license. A third-party page dated 2026-10-18
+reports the license file's copyright line now names "ClickHouse, Inc."
+as holder post-acquisition, with no license text change. A September
+2026 comparison article quotes Langfuse stating "no planned changes to
+licensing." Nothing here changes the standing read: if this project ever
+did want LLM observability, the license is still clean, but it remains
+moot regardless, per the next paragraph.
+
+**Verdict unchanged, for the same reason as every prior slice-5 check:**
+this project emits zero OpenTelemetry telemetry today (its own `_emit()`
+events are a from-scratch, stdlib-only mechanism) and the zero-dependency
+constraint rules out adopting the OTel SDK or the Langfuse client
+regardless of either's maturity or license. The only thing this slice
+tracks is naming-vocabulary value (would this project's own `_emit()`
+event names look like OTel's if it ever needed to), and attribute names
+that are still Development-status are not something to copy into this
+project's own naming yet. No code change. No dependency change.
+
+Slice 6 (security advisories, last checked 2026-12-20) is now the
+least-recently-checked slot for the next session.
+
+Sources: [GenAI spans spec](https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/), [GenAI semantic conventions overview](https://opentelemetry.io/docs/specs/semconv/gen-ai/), [semantic-conventions-genai repo](https://github.com/open-telemetry/semantic-conventions-genai), [Langfuse press/license page](https://langfuse.com/press), [Langfuse open-sourcing changelog](https://langfuse.com/changelog/2025-06-04-open-sourcing-langfuse)
+
+---
+
 ## 2026-12-24 — Slice 3 re-check: agent frameworks (ONE CANDIDATE FOUND, ARCHIVED/PRE-ALPHA - VERDICT UNCHANGED)
 
 Per checkpoint 135's Next Steps, slice 3 (agent frameworks modeling an org -

@@ -6,6 +6,8 @@ This is the resource layer that grounds agent decisions (agent_decisions.py)
 and workflow approvals (workflows.py) in finite money and headcount, rather
 than letting agents execute or delegate as if resources were unlimited.
 """
+import contextlib
+import fcntl
 import json
 import statistics
 import threading
@@ -152,38 +154,180 @@ class BudgetManager:
 
     def __init__(self, data_file: str = "data/budgets.json"):
         self.data_file = Path(data_file)
+        self.lock_file = self.data_file.with_suffix(".lock")
         self.budgets: Dict[str, DepartmentBudget] = {}
         self.expense_log: List[ExpenseRecord] = []
         self.rollover_log: List[PeriodRollover] = []
-        # Guards save() against concurrent department-head threads all
-        # writing this same file at once. Proven live: 400 concurrent
-        # request_expense() calls across 200 brand-new departments
-        # produced a data/budgets.json that failed to parse
-        # ("Extra data") - two threads' open(file, 'w')/json.dump() calls
-        # interleaved their writes, and a third run silently landed a
-        # stale, lower total (395 vs. the real 400) because an
-        # earlier-captured snapshot finished writing to disk after a
-        # later, more complete one. RLock (not Lock) because save() is
-        # also called from inside the lock already held by register()'s
-        # equivalent in agent_state.py's sibling fix, and because
-        # _roll_if_due() calls save() while a caller higher up (get_budget,
-        # organization_summary, ...) may already hold this same lock.
+        # Guards save() against concurrent department-head THREADS all
+        # writing this same file at once, within this one process. Proven
+        # live: 400 concurrent request_expense() calls across 200
+        # brand-new departments produced a data/budgets.json that failed
+        # to parse ("Extra data") - two threads' open(file, 'w')/
+        # json.dump() calls interleaved their writes, and a third run
+        # silently landed a stale, lower total (395 vs. the real 400)
+        # because an earlier-captured snapshot finished writing to disk
+        # after a later, more complete one. RLock (not Lock) because
+        # save() is also called from inside the lock already held by
+        # register()'s equivalent in agent_state.py's sibling fix, and
+        # because _roll_if_due() calls save() while a caller higher up
+        # (get_budget, organization_summary, ...) may already hold this
+        # same lock.
         self._lock = threading.RLock()
-        self.load()
+        # This RLock alone does NOT make cross-PROCESS access safe, and
+        # for years nothing here claimed otherwise - this docstring used
+        # to just say "guards save() against concurrent writes" with no
+        # process qualifier, which read as a stronger guarantee than the
+        # RLock actually gives: it only ever serializes threads sharing
+        # this one Python object. main_v2.py's _tasks_file_lock() docstring
+        # already named the gap explicitly for TASKS_FILE ("any number of
+        # independent main_v2.py invocations ... can call with no shared
+        # Python process, so a threading lock alone cannot close the gap
+        # between them") and listed budgets.py as one of the files it
+        # assumed *didn't* need that treatment, on the theory that those
+        # modules are "guarded by a shared in-memory manager instance" -
+        # true only within a single process, and README.md's own `serve`
+        # row documents the exact scenario that breaks that theory: the
+        # dashboard (web_server.py, one long-lived process, loading this
+        # file once at startup) is meant to run "reading and writing the
+        # exact same data/*.json" a separately-invoked `main_v2.py` CLI
+        # command does, in its own process with its own BudgetManager and
+        # its own, independently-stale in-memory copy of the same budgets.
+        # Confirmed live (see tests/test_budget_cross_process_lock.py):
+        # two real `python3` subprocesses, each with a fresh BudgetManager
+        # on the same data file, each calling request_expense() 50 times
+        # against a single $10,000 allocation with no coordination beyond
+        # what existed here before this fix - one process's save() tore
+        # the other's mid-write (`json.decoder.JSONDecodeError: Expecting
+        # value`, the identical shape checkpoint 113 already proved for
+        # threads), and the two processes' independently-stale `can_afford()`
+        # checks together accepted $10,000 total across what each believed
+        # were ordinary, affordable expenses - but the final file on disk
+        # landed at $5,000 spent / 50 expense records, because each
+        # process's save() unconditionally overwrote the whole file with
+        # its own stale snapshot, discarding the sibling's committed half
+        # outright. fcntl.flock is POSIX-only, same platform assumption
+        # main_v2.py's _tasks_file_lock() already made and named for the
+        # identical reason (nothing in this repo claims Windows support).
+        self._cross_process_depth = 0
+        self._cross_process_handle = None
+        # Routed through _locked() rather than a bare self.load(): the
+        # unprotected call this replaced raced the exact same way every
+        # other direct self.load() in this class used to - confirmed live,
+        # a second process constructing its own BudgetManager while a
+        # sibling process's save() was mid-write crashed right here with
+        # the identical torn-file JSONDecodeError the fix above closes for
+        # every other entry point.
+        with self._locked():
+            pass
+
+    @contextlib.contextmanager
+    def _locked(self, reload: bool = True):
+        """Acquire both the in-process RLock and a cross-process fcntl
+        lock on `self.lock_file`, so no two processes' save() calls can
+        ever interleave their writes - every method that can reach
+        self.save() (directly, or via _roll_if_due()) goes through this,
+        not just the six methods that mutate state on purpose, because an
+        advisory flock only protects against a writer that also takes it:
+        a save() path left outside this method could still tear another
+        process's locked, in-progress write even though the writer who
+        actually requested a change never collides with itself.
+
+        `reload`, True by default, also calls self.load() right after
+        taking the flock, refreshing self.budgets/self.expense_log/
+        self.rollover_log from disk before the caller's body runs - this
+        process's in-memory copy could be stale the instant another
+        process has saved since this manager's last reload (construction,
+        or this same critical section's last entry). The six methods that
+        mutate state (allocate, ensure_allocated, request_expense,
+        reserve_funds, confirm_reservation, cancel_reservation) need this:
+        they read-modify-write real money and must start from the latest
+        committed figure, not a copy this process has been holding since
+        it started. Pass reload=False for a path that only ever reads
+        (get_budget, organization_summary, expense_breakdown,
+        recent_expenses, over_budget_departments, rollover_history) -
+        these still take the flock (so a rollover-triggered save() inside
+        _roll_if_due() can't collide with a concurrent writer either), but
+        deliberately do NOT discard whatever this process is already
+        holding in memory, including a test's own direct field poke that
+        was never persisted (e.g. backdating a DepartmentBudget's
+        period_start to simulate elapsed time - there is no clock to
+        fast-forward otherwise) - the same in-process-cache behavior these
+        six read paths have always had. The resulting limitation is real
+        and intentional, not accidental: two processes' PURE reads of the
+        same department can still disagree with each other, only a write
+        is guaranteed to see the latest committed state first. See
+        DAILY_PROGRESS.md's checkpoint for this fix for why that line was
+        drawn here rather than reloading every read path too.
+
+        Reentrant across nested calls within this same process/thread
+        (e.g. request_expense() calling get_budget() while both are
+        `_locked()`): `_cross_process_depth` tracks nesting the same way
+        threading.RLock already does for `self._lock`, so only the
+        outermost entry actually takes the flock (and, if requested,
+        reloads) - a second `open()+flock()` on the same file from code
+        already holding it would otherwise block forever, since flock()
+        locks are owned by the open file description, not the process or
+        thread; an inner call's own `reload` argument is moot either way,
+        since only the outermost entry's decides anything.
+        """
+        with self._lock:
+            if self._cross_process_depth == 0:
+                self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+                self._cross_process_handle = open(self.lock_file, "a+")
+                fcntl.flock(self._cross_process_handle, fcntl.LOCK_EX)
+                if reload:
+                    self.load()
+            self._cross_process_depth += 1
+            try:
+                yield
+            finally:
+                self._cross_process_depth -= 1
+                if self._cross_process_depth == 0:
+                    fcntl.flock(self._cross_process_handle, fcntl.LOCK_UN)
+                    self._cross_process_handle.close()
+                    self._cross_process_handle = None
 
     def load(self):
-        """Load budgets, expense history, and rollover history from file."""
+        """Load budgets, expense history, and rollover history from file.
+
+        Refreshes an already-known department's DepartmentBudget *in place*
+        (updates its __dict__) rather than replacing the object outright.
+        _locked() (above) now calls this on every entry, not just once at
+        construction, so any caller already holding a reference from an
+        earlier get_budget()/allocate() call must keep seeing live data
+        through that same reference - not a snapshot orphaned the moment
+        the next `_locked()` call (its own, or another mutator's) reloads.
+        Confirmed live before this fix: replacing the dict entry wholesale
+        here made every caller of the shape `budget = bm.get_budget(x);
+        bm.request_expense(x, ...); assert budget.spent == ...` - which
+        this file's own tests, task_executor_v2.py's budget checks, and
+        workflows.py's approval gates all do - read `budget.spent` back as
+        whatever it was before the second call, because `budget` pointed
+        at an instance load() had already swapped out for a separately
+        mutated one. A department this process has never seen before still
+        gets a fresh DepartmentBudget(**budget_data), same as before.
+        """
         if not self.data_file.exists():
             return
         with open(self.data_file) as f:
             data = json.load(f)
             for department, budget_data in data.get("budgets", {}).items():
-                self.budgets[department] = DepartmentBudget(**budget_data)
+                if department in self.budgets:
+                    self.budgets[department].__dict__.update(budget_data)
+                else:
+                    self.budgets[department] = DepartmentBudget(**budget_data)
             self.expense_log = [ExpenseRecord(**e) for e in data.get("expenses", [])]
             self.rollover_log = [PeriodRollover(**r) for r in data.get("rollovers", [])]
 
     def save(self):
-        """Persist budgets, expense history, and rollover history to file."""
+        """Persist budgets, expense history, and rollover history to file.
+
+        Always called from within a `_locked()` critical section (directly
+        or via a caller higher up the same call chain) - it does not take
+        the cross-process lock itself, only the in-process `self._lock`,
+        which is already held reentrantly by whichever `_locked()` caller
+        is on the stack.
+        """
         with self._lock:
             self.data_file.parent.mkdir(parents=True, exist_ok=True)
             data = {
@@ -249,7 +393,7 @@ class BudgetManager:
         only ensure_allocated()'s callers that already know they're
         falling back for an unrecognized name pass True.
         """
-        with self._lock:
+        with self._locked():
             self.budgets[department] = DepartmentBudget(
                 department=department, allocated=amount, period=period,
                 unrecognized_department=unrecognized_department)
@@ -267,14 +411,14 @@ class BudgetManager:
         created here - once one already exists for `department`, this call
         is a no-op read and the flag recorded at creation stands.
         """
-        with self._lock:
+        with self._locked():
             if department not in self.budgets:
                 return self.allocate(department, amount, period,
                                       unrecognized_department=unrecognized_department)
             return self.budgets[department]
 
     def get_budget(self, department: str) -> Optional[DepartmentBudget]:
-        with self._lock:
+        with self._locked(reload=False):
             budget = self.budgets.get(department)
             if budget is not None:
                 self._roll_if_due(budget)
@@ -289,7 +433,7 @@ class BudgetManager:
             # it, manufacturing available budget rather than spending it.
             return False, f"Expense amount cannot be negative: ${amount:,.2f}"
 
-        with self._lock:
+        with self._locked():
             budget = self.get_budget(department)
             if not budget:
                 return False, f"No budget allocated for '{department}'"
@@ -311,7 +455,7 @@ class BudgetManager:
         if amount < 0:
             return False, f"Reservation amount cannot be negative: ${amount:,.2f}"
 
-        with self._lock:
+        with self._locked():
             budget = self.get_budget(department)
             if not budget:
                 return False, f"No budget allocated for '{department}'"
@@ -325,7 +469,7 @@ class BudgetManager:
                              description: str = "", task_id: Optional[str] = None,
                              agent_id: Optional[str] = None) -> float:
         """Approval granted: convert a reservation into a logged expense."""
-        with self._lock:
+        with self._locked():
             budget = self.get_budget(department)
             if not budget:
                 return 0.0
@@ -340,7 +484,7 @@ class BudgetManager:
 
     def cancel_reservation(self, department: str, reference_id: str):
         """Approval denied: release held funds back to the department."""
-        with self._lock:
+        with self._locked():
             budget = self.get_budget(department)
             if budget:
                 budget.release_reservation(reference_id)
@@ -366,7 +510,7 @@ class BudgetManager:
 
     def organization_summary(self) -> Dict[str, float]:
         """Organization-wide totals across all department budgets."""
-        with self._lock:
+        with self._locked(reload=False):
             self._roll_all_due()
             if not self.budgets:
                 return {"total_allocated": 0.0, "total_spent": 0.0, "total_reserved": 0.0, "total_available": 0.0}
@@ -394,7 +538,7 @@ class BudgetManager:
         key when no expense has been logged yet, matching this file's own
         absence-means-never-spent convention.
         """
-        with self._lock:
+        with self._locked(reload=False):
             breakdown: Dict[str, float] = {}
             for expense in self.expense_log:
                 if department is not None and expense.department != department:
@@ -417,13 +561,13 @@ class BudgetManager:
         `rollover_log` above, just one field over: the aggregate had a
         reader, the ledger behind it didn't.
         """
-        with self._lock:
+        with self._locked(reload=False):
             matches = [e for e in self.expense_log if department is None or e.department == department]
             return sorted(matches, key=lambda e: e.timestamp, reverse=True)
 
     def over_budget_departments(self, threshold: float = 0.9) -> List[str]:
         """Departments whose utilization has crossed the warning threshold."""
-        with self._lock:
+        with self._locked(reload=False):
             self._roll_all_due()
             return [dept for dept, b in self.budgets.items() if b.utilization_pct() >= threshold]
 
@@ -442,7 +586,7 @@ class BudgetManager:
         through the check" rule `get_budget()`/`organization_summary()`
         already follow, rather than only showing up the next time something
         else happens to touch that department's budget."""
-        with self._lock:
+        with self._locked(reload=False):
             self._roll_all_due()
             matches = [r for r in self.rollover_log if department is None or r.department == department]
             return sorted(matches, key=lambda r: r.rolled_at, reverse=True)
