@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Callable, Any, Tuple
 from enum import Enum
 from pathlib import Path
+import contextlib
+import fcntl
 import json
 import threading
 import uuid
@@ -196,6 +198,7 @@ class WorkflowEngine:
     def __init__(self, data_file: str = "data/workflows.json", budget_manager=None,
                  agent_state_registry=None):
         self.data_file = Path(data_file)
+        self.lock_file = self.data_file.with_suffix(".lock")
         self.templates: Dict[str, WorkflowTemplate] = {}
         self.instances: Dict[str, WorkflowInstance] = {}
         # Defaults to the shared global BudgetManager (unchanged behavior);
@@ -207,35 +210,120 @@ class WorkflowEngine:
         # a caller happens to pass. Same DI pattern as budget_manager above.
         self.agent_state_registry = agent_state_registry or _default_agent_state_registry
         # Guards self.instances (and self.templates) against concurrent
-        # mutation/iteration, and serializes save()'s full-file rewrite.
-        # Proven live (not assumed): WorkflowEngine had the identical
-        # unsynchronized "mutate shared dict -> open(path, 'w') ->
-        # json.dump()" shape budgets.py/agent_state.py/performance.py had
-        # before checkpoint 113's fix, with no lock at all. A direct repro
-        # - many threads calling create_instance() concurrently against a
-        # padded instances dict, bypassing web_server.py's own _write_lock
-        # (which only serializes the mutating HTTP routes among
-        # themselves, never against the unlocked read-only /api/workflows
-        # and per-instance status routes that read self.instances directly)
-        # - reliably hit both of that checkpoint's failure shapes on this
-        # class too: `RuntimeError: dictionary changed size during
-        # iteration` (save()'s `for instance_id, instance in
-        # self.instances.items()`, racing another thread's dict insert)
-        # and outright corrupt JSON (`Extra data`) when two save() calls'
-        # writes interleaved. RLock, not Lock, because complete_step()/
+        # mutation/iteration, and serializes save()'s full-file rewrite,
+        # within this one process. RLock, not Lock, because complete_step()/
         # approve_step() call self.check_complete() - which itself takes
         # this lock - while still holding it themselves.
         self._lock = threading.RLock()
-        self.load()
+        # This RLock alone is NOT cross-process safe - it only ever
+        # serializes threads sharing this one Python object. Checkpoint 137
+        # fixed the identical gap in budgets.py's BudgetManager (two
+        # separate `python3` processes - e.g. web_server.py's dashboard and
+        # a main_v2.py CLI invocation, exactly the dual-use README.md's
+        # `serve` row documents - each with its own fresh, independently
+        # stale in-memory copy, each save() unconditionally overwriting the
+        # whole file) and named WorkflowEngine as sharing the same shape and
+        # the same real-money exposure (reservations/approvals), left for a
+        # future session. Confirmed live this session, not assumed: two real
+        # subprocesses, each a fresh WorkflowEngine on the same data file,
+        # each calling create_instance() 40 times with no coordination beyond
+        # this RLock - one process's save() tore the other's mid-write
+        # (`json.decoder.JSONDecodeError: Expecting value`), the identical
+        # shape budgets.py had. fcntl.flock is POSIX-only, same platform
+        # assumption budgets.py's own fix and main_v2.py's
+        # _tasks_file_lock() already made (nothing in this repo claims
+        # Windows support).
+        self._cross_process_depth = 0
+        self._cross_process_handle = None
+        # Routed through _locked() rather than a bare self.load(): the
+        # unprotected call this replaced raced the exact same way every
+        # other direct self.load() in this class used to - a second process
+        # constructing its own WorkflowEngine while a sibling process's
+        # save() was mid-write crashes right here with the identical
+        # torn-file JSONDecodeError the fix below closes for every other
+        # entry point.
+        with self._locked():
+            pass
+
+    @contextlib.contextmanager
+    def _locked(self, reload: bool = True):
+        """Acquire both the in-process RLock and a cross-process fcntl lock
+        on `self.lock_file`, so no two processes' save() calls can ever
+        interleave their writes - every method that can reach self.save()
+        goes through this, not just the ones that mutate state on purpose,
+        because an advisory flock only protects against a writer that also
+        takes it.
+
+        `reload`, True by default, also calls self.load() right after
+        taking the flock, refreshing self.instances from disk before the
+        caller's body runs - this process's in-memory copy could be stale
+        the instant another process has saved since this manager's last
+        reload. Every method that can mutate an instance and save() it
+        (create_instance, start_instance, complete_step, execute_step,
+        approve_step, retry_blocked_step, get_next_step, check_complete)
+        needs this: a reservation/approval read-modify-write must start
+        from the latest committed state, not a copy this process has been
+        holding since it started - the same reasoning budgets.py's
+        _locked() docstring gives for its six money-mutating methods.
+        Pass reload=False for a path that only ever reads (get_instance,
+        list_instances, get_status) - these still take the flock (so they
+        can never observe a half-written file), but deliberately do NOT
+        discard whatever this process already holds in memory, the same
+        in-process-cache behavior these three read paths have always had
+        and that this codebase's tests rely on elsewhere (budgets.py's
+        "poke a field directly, there's no clock to fast-forward" idiom).
+        Two processes' pure reads of the same instance can still disagree
+        with each other; only a write is guaranteed to see the latest
+        committed state first - the same deliberate, named limit
+        budgets.py's fix drew.
+
+        Reentrant across nested calls within this same process/thread
+        (e.g. complete_step() calling self.check_complete() while both are
+        `_locked()`): `_cross_process_depth` tracks nesting the same way
+        threading.RLock already does for `self._lock`, so only the
+        outermost entry actually takes the flock (and, if requested,
+        reloads) - a second open()+flock() on the same file from code
+        already holding it would otherwise block forever, since flock()
+        locks are owned by the open file description, not the process or
+        thread.
+        """
+        with self._lock:
+            if self._cross_process_depth == 0:
+                self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+                self._cross_process_handle = open(self.lock_file, "a+")
+                fcntl.flock(self._cross_process_handle, fcntl.LOCK_EX)
+                if reload:
+                    self.load()
+            self._cross_process_depth += 1
+            try:
+                yield
+            finally:
+                self._cross_process_depth -= 1
+                if self._cross_process_depth == 0:
+                    fcntl.flock(self._cross_process_handle, fcntl.LOCK_UN)
+                    self._cross_process_handle.close()
+                    self._cross_process_handle = None
 
     def load(self):
-        """Load persisted instances from file. Templates are never persisted."""
+        """Load persisted instances from file. Templates are never persisted.
+
+        Refreshes an already-known instance's WorkflowInstance *in place*
+        (updates its __dict__) rather than replacing the object outright -
+        the same reasoning budgets.py's load() gives for DepartmentBudget.
+        _locked() (above) now calls this on every entry, not just once at
+        construction, so a caller already holding a reference from an
+        earlier create_instance()/get_instance() call must keep seeing live
+        data through that same reference, not a snapshot orphaned the
+        moment the next _locked() call (its own, or another mutator's)
+        reloads. An instance this process has never seen before still gets
+        a fresh WorkflowInstance.
+        """
         if not self.data_file.exists():
             return
         with open(self.data_file) as f:
             data = json.load(f)
         for instance_id, inst_data in data.items():
-            self.instances[instance_id] = WorkflowInstance(
+            parsed = dict(
                 workflow_id=inst_data["workflow_id"],
                 workflow_name=inst_data["workflow_name"],
                 instance_id=inst_data["instance_id"],
@@ -249,9 +337,20 @@ class WorkflowEngine:
                 completed_at=inst_data.get("completed_at"),
                 error=inst_data.get("error"),
             )
+            if instance_id in self.instances:
+                self.instances[instance_id].__dict__.update(parsed)
+            else:
+                self.instances[instance_id] = WorkflowInstance(**parsed)
 
     def save(self):
-        """Persist instances to file."""
+        """Persist instances to file.
+
+        Always called from within a `_locked()` critical section (directly
+        or via a caller higher up the same call chain) - it does not take
+        the cross-process lock itself, only the in-process `self._lock`,
+        which is already held reentrantly by whichever `_locked()` caller
+        is on the stack.
+        """
         with self._lock:
             self.data_file.parent.mkdir(parents=True, exist_ok=True)
             data = {}
@@ -280,7 +379,7 @@ class WorkflowEngine:
 
     def create_instance(self, workflow_id: str, input_data: Dict[str, Any]) -> Optional[WorkflowInstance]:
         """Create workflow instance from template."""
-        with self._lock:
+        with self._locked():
             template = self.templates.get(workflow_id)
             if not template:
                 return None
@@ -292,7 +391,7 @@ class WorkflowEngine:
 
     def start_instance(self, instance_id: str) -> bool:
         """Start workflow execution."""
-        with self._lock:
+        with self._locked():
             instance = self.instances.get(instance_id)
             if not instance or instance.status != WorkflowStatus.PENDING:
                 return False
@@ -343,7 +442,7 @@ class WorkflowEngine:
         names a step_id directly - from skipping that entirely, bypassing
         any approval gate on the skipped steps in the process.
         """
-        with self._lock:
+        with self._locked():
             instance = self.instances.get(instance_id)
             if not instance:
                 return False
@@ -457,7 +556,7 @@ class WorkflowEngine:
         call afterward - this only performs and records the work, it
         doesn't grant approval.
         """
-        with self._lock:
+        with self._locked():
             instance = self.instances.get(instance_id)
             if not instance:
                 return False
@@ -604,7 +703,7 @@ class WorkflowEngine:
         AWAITING_APPROVAL - see execute_step()'s own idempotency comment)
         before a new decision can be recorded on it.
         """
-        with self._lock:
+        with self._locked():
             instance = self.instances.get(instance_id)
             if not instance:
                 return False, "Instance not found"
@@ -662,7 +761,7 @@ class WorkflowEngine:
         department's budget has been topped up for a new period. A step
         stays BLOCKED/the workflow stays ESCALATED forever otherwise; this
         is the only way out short of abandoning the instance."""
-        with self._lock:
+        with self._locked():
             instance = self.instances.get(instance_id)
             if not instance:
                 return False, "Instance not found"
@@ -696,7 +795,7 @@ class WorkflowEngine:
         budget; if the department can't afford it, the step is blocked and the
         workflow escalates instead of silently proceeding into an approval gate
         no one can actually fund."""
-        with self._lock:
+        with self._locked():
             instance = self.instances.get(instance_id)
             if not instance or instance.status != WorkflowStatus.IN_PROGRESS:
                 return None
@@ -793,7 +892,7 @@ class WorkflowEngine:
 
     def check_complete(self, instance_id: str) -> bool:
         """Check if workflow is complete."""
-        with self._lock:
+        with self._locked():
             instance = self.instances.get(instance_id)
             if not instance:
                 return False
@@ -815,7 +914,7 @@ class WorkflowEngine:
 
     def get_instance(self, instance_id: str) -> Optional[WorkflowInstance]:
         """Retrieve workflow instance."""
-        with self._lock:
+        with self._locked(reload=False):
             return self.instances.get(instance_id)
 
     def list_instances(self) -> List[WorkflowInstance]:
@@ -825,12 +924,12 @@ class WorkflowEngine:
         find an instance_id at all was to already have one (printed once, at
         `workflow start` time): there was no "list" in either the CLI or the
         web layer, just per-id lookups."""
-        with self._lock:
+        with self._locked(reload=False):
             return sorted(self.instances.values(), key=lambda i: i.created_at, reverse=True)
 
     def get_status(self, instance_id: str) -> Optional[Dict[str, Any]]:
         """Get workflow status report."""
-        with self._lock:
+        with self._locked(reload=False):
             instance = self.instances.get(instance_id)
             if not instance:
                 return None

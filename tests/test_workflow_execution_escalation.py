@@ -108,6 +108,12 @@ def test_get_next_step_keeps_returning_the_escalated_step():
     # silently see the workflow move past the still-undone step.
     refreshed = engine.get_instance(instance.instance_id)
     refreshed.status = WorkflowStatus.IN_PROGRESS  # operator/CLI re-arms after noticing the issue
+    # Checkpoint 138's cross-process lock made get_next_step() reload the
+    # instance from disk before it runs; the unsaved poke above is gone
+    # the instant that reload happens unless persisted first - same
+    # one-line fix budgets.py's own tests needed at checkpoint 137 for
+    # the identical reason.
+    engine.save()
     next_step = engine.get_next_step(instance.instance_id)
     print(f"  next_step: {next_step.step_id if next_step else None}")
     assert next_step is not None

@@ -1,3 +1,308 @@
+# Daily Progress Report - December 26, 2026
+
+## 🐛 CHECKPOINT 138: WORKFLOWENGINE HAD THE IDENTICAL CROSS-PROCESS LOCK GAP CHECKPOINT 137 FIXED IN BUDGETMANAGER - TWO PROCESSES TORE EACH OTHER'S `data/workflows.json`
+
+### The scheduled Routine's stored prompt is still drifted - flagged a fifth time
+
+Same gap checkpoints 134-137 already flagged, escalated again this
+session: this session's fired prompt was once more the generic,
+non-project-specific template (`ROADMAP.md`, "Phase 1 (Agent
+Specialization)" language) rather than `DAILY_ROUTINE_PROMPT.md`. Per
+`DAILY_ROUTINE_PROMPT.md`'s own stated resolution rule ("if they drift,
+this file is the intent and the Routine is what actually runs"), this
+session again followed `DAILY_ROUTINE_PROMPT.md`/`CLAUDE.md`'s real
+methodology instead, continuing checkpoint numbering from 137. Four
+prior checkpoints recording this (134, 135, 136, 137) and two prior push
+notifications (136, this session's own) have not produced a re-paste of
+the Routine's stored prompt - raised to the owner again this session,
+via push notification.
+
+Also found and resolved this session, not a code issue: on arrival, this
+session's local `main` branch (and its detached `HEAD`) were one commit
+behind `origin/main` - `git fetch` showed the clone's cached
+`remotes/origin/main` ref was simply stale from container start, not
+that checkpoint 137's commit had failed to push (it was already on
+`origin/main`). Fast-forwarded local `main` to match; no data was ever at
+risk, but worth naming since a detached `HEAD` on session start is worth
+double-checking rather than assuming.
+
+### Research first (slice 6, security advisories, next in the fixed 3→5→6→1→4→2 cycle)
+
+Checkpoint 137's Next Steps pointed to slice 6 directly this time (no
+re-derivation needed - the table is unambiguous after slice 5 was
+checked last session). Checked CPython/stdlib advisories against the
+exact modules this project actually exercises: `json`, `fcntl`,
+`threading`, `pathlib`, `subprocess`, `uuid`, and `http.server`
+(`web_server.py`'s `BaseHTTPRequestHandler`/`ThreadingHTTPServer`, used
+as a server, never as an `http.client` caller).
+
+**Finding: no advisory affects this project's actual stdlib surface.**
+This container runs Python 3.13.18 (confirmed via `python3 --version`),
+itself an expedited security release from 2026-10-25 - its substantive
+fix is the `ssl` module blocking the compromised eMudhra intermediate CA
+keys (not reachable here: this project makes no outbound TLS calls by
+default in mock mode, and `ssl` isn't imported anywhere in the repo).
+The same release cycle's other publicized items - a `tarfile` symlink
+extraction CVE and a `tempfile.TemporaryDirectory` cleanup race - touch
+modules this project never imports (no `tarfile`, no
+`tempfile.TemporaryDirectory`). One real CVE surfaced in the broader
+search, CVE-2025-13836 (excessive read buffering DoS in `http.client`),
+but it's the client side of HTTP - this project's only HTTP code is
+`web_server.py` acting as a server via `http.server`, and the one place
+an outbound HTTP call is even possible, `llm_provider.py`'s optional
+`requests`-based Groq path, is itself gated behind a `try: import
+requests / except ImportError` at module load (line 31-34) and the
+zero-dependency default never installs it - already a settled, pre-
+existing pattern, not a new finding. **Verdict: nothing actionable**;
+next slice-6 check should re-run this same scoped search, not expand it,
+since this project's exercised stdlib surface is small and stable. No
+code change, no dependency change. Full writeup in `RESEARCH_LOG.md`'s
+2026-12-26 entry. Slice 1 (model/provider landscape) is next in
+rotation.
+
+### 🔎 Confirmed live before writing a fix - exactly checkpoint 137's own named next risk, in `workflows.py` this time
+
+Checkpoint 137's Next Steps named this directly, in priority order:
+`agent_state.py`'s `AgentRegistry`, `performance.py`'s
+`PerformanceAnalytics`, and `workflows.py`'s `WorkflowEngine` all share
+`budgets.py`'s pre-137 shape (one `load()` at construction, a
+threading-only `RLock`, reachable from two separate OS processes per
+`README.md`'s own `serve` row), with `workflows.py` named first because
+reservations/approvals are real money, the same category checkpoint 137
+closed for `budgets.py`. That note explicitly declined to mechanically
+copy-paste the fix, since each class needs "its own live repro and its
+own care around which of its methods are safe to leave un-reloaded."
+Doing exactly that for `WorkflowEngine` this session.
+
+Confirmed live with two real `python3` subprocesses (not threads - see
+`tests/test_workflow_cross_process_lock.py`), each with its own fresh
+`WorkflowEngine` on one shared data file, each registering the
+`bug_fix` template and calling `create_instance()` 40 times with zero
+coordination beyond what existed before this fix:
+
+```
+A rc: 0 stdout: 40
+B rc: 1 stdout: (none)
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+```
+
+The identical torn-file crash checkpoint 137 proved for `budgets.py`:
+`open(path, 'w')` truncates on open, so a reader mid-write (another
+process's concurrent `save()`) gets a half-written file. Unlike
+`budgets.py`'s repro, this one didn't need padding or thread-timing
+tricks to widen the window - two real OS processes each doing nothing
+but `create_instance()` in a tight loop against one `data/workflows.json`
+hit it reliably on the very first concurrent run.
+
+### 🔧 Fix - scoped to `workflows.py` only, same shape as checkpoint 137's
+
+Added the identical cross-process `fcntl.flock` pattern (POSIX-only,
+same documented platform assumption `budgets.py`/`main_v2.py`'s
+`_tasks_file_lock()` already made) via a new reentrant
+`WorkflowEngine._locked(reload=True)` context manager, replacing every
+`with self._lock:` that can reach `self.save()`:
+
+- **Reload on every entry (`reload=True`, the default)**:
+  `create_instance`, `start_instance`, `complete_step`, `execute_step`,
+  `approve_step`, `retry_blocked_step`, `get_next_step`,
+  `check_complete` - every method that can mutate an instance and
+  persist it, including the budget reservation/approval paths that are
+  real money, the exact reason checkpoint 137 named this class first.
+- **No reload (`reload=False`)**: `get_instance`, `list_instances`,
+  `get_status` - still take the flock (so they can never read a
+  half-written file, and so a rollover-shaped future caller can't race
+  them either), but deliberately do **not** discard whatever this
+  process already holds in memory - preserving this codebase's own
+  "poke a field directly to simulate an operator/CLI re-arming an
+  instance, there is no other way to drive it" test idiom (used across
+  `test_workflow_execution_escalation.py`, `test_workflow_depends_on_
+  enforced.py`, `test_workflow_execute_step_idempotent.py`, and others).
+  Same split, same reasoning, as `budgets.py`'s read/write line at
+  checkpoint 137 - confirmed necessary here too: an initial draft that
+  reloaded on every entry broke three existing tests, below.
+- `register_template()` is **not** routed through `_locked()` -
+  templates are never persisted (by design; see `WorkflowEngine`'s own
+  class docstring) and re-registered from code at the start of every
+  process, so there is nothing for a second process to race on this
+  path. Left on the plain in-process `self._lock`.
+- `load()` now updates an already-known instance's `WorkflowInstance`
+  **in place** (`__dict__.update(...)`) rather than replacing the
+  object, so a caller already holding a reference from an earlier
+  `create_instance()`/`get_instance()` call keeps seeing live data
+  through it - same reasoning, same necessity, as `budgets.py`'s
+  identical change at checkpoint 137.
+- The constructor's own initial load is now routed through `_locked()`
+  too (was a bare `self.load()`), closing the identical torn-read crash
+  at construction time that every other direct call used to have.
+
+**Three existing tests needed a one-line fix each**, the same shape
+checkpoint 137 hit in `budgets.py`: a direct, unsaved field poke
+(`instance.step_status["verify"] = StepStatus.APPROVED` in
+`test_workflow_depends_on_enforced.py`; `instance.step_status["intake"]
+= StepStatus.APPROVED` in `test_workflow_execute_step_idempotent.py`;
+`refreshed.status = WorkflowStatus.IN_PROGRESS` in
+`test_workflow_execution_escalation.py`) made right before calling one
+of the now-reloading methods was silently discarded the instant that
+method's `_locked(reload=True)` pulled the still-stale on-disk copy and
+overwrote the in-memory object's `__dict__` wholesale. Each now calls
+`engine.save()` immediately after its poke, with a comment explaining
+why - none changed what they assert.
+
+### Behavior change: yes, named explicitly, one direction only
+
+Identical shape and identical scope to checkpoint 137's own callout: no
+change to any single-process CLI invocation or any single long-running
+`web_server.py` session used alone. The change is additive safety for
+two processes touching `data/workflows.json` at once: previously one
+silently won and the other's committed instance creations/step
+completions/approvals vanished with no trace (or the file tore
+outright); now both survive. **Read freshness across processes is still
+not guaranteed**, named as such in `_locked()`'s own docstring exactly
+as `budgets.py`'s was: `get_instance()`/`list_instances()`/`get_status()`
+called from two different long-lived processes can still disagree about
+an instance's current state until the next time either process actually
+writes through this file. Confirmed live end-to-end (see Validation):
+`web_server.py`'s dashboard kept reporting a step as `pending` after a
+separate CLI process had completed it via `workflow complete`, until the
+dashboard's own next *write* call (`workflow next` via `/api/workflow/
+next`) reloaded and correctly picked up the CLI's completion and
+advanced to the right next step - the deliberate, named limit working
+exactly as designed, not a residual bug.
+
+### 📁 New artifact: `data/workflows.lock`, a sibling of `data/budgets.lock`/`data/tasks.lock`
+
+Same standing, undecided status as `data/tasks.lock` (open since
+checkpoint 128) and `data/budgets.lock` (open since checkpoint 137): not
+added to `.gitignore` this session, not decided unilaterally. Three
+`*.lock` files with the identical open policy question now exist; left
+for the owner to settle once, for all three, rather than guessed at
+piecemeal a third time.
+
+### 🧪 Validation
+
+New file `tests/test_workflow_cross_process_lock.py`, same structure as
+`tests/test_budget_cross_process_lock.py`:
+1. `test_two_processes_hammering_create_instance_lose_nothing` - two real
+   `subprocess.Popen` child processes (not threads), run both
+   sequentially and then concurrently, each registering `bug_fix` and
+   calling `create_instance()` 40 times against one shared data file;
+   asserts both survive without crashing, the file still parses, and the
+   final on-disk instance count exactly matches the number of instances
+   both processes together created (80/80 - the proven failure mode
+   crashed outright before this fix, and would have silently dropped
+   whichever process's full-file overwrite landed last).
+2. `test_read_only_methods_still_see_this_process_own_unsaved_pokes` -
+   pins the other half of the invariant: a direct, unsaved
+   `step_status` edit survives a later `get_instance()` call in the same
+   process, and `get_instance()` returns the *same object*, not a
+   reload-replaced copy - guards against a future session reintroducing
+   the unconditional-reload version of this fix that broke three
+   existing tests during development (see Fix, above).
+
+`python3 -m py_compile` clean on `workflows.py` and all touched test
+files. Full `tests/test_*.py` suite - 120 files (119 + this session's
+new one) - run twice back-to-back from a clean `git checkout`, zero
+failures. `tests/test_workflow_cross_process_lock.py` and
+`tests/test_workflow_concurrent_save_race.py` (the pre-existing
+threading-only race test, confirming this fix didn't regress that one)
+both individually run twice back-to-back.
+
+Exercised live through the real CLI and the real `web_server.py`
+together, exactly as `README.md`'s `serve` row describes and checkpoint
+137's own validation did: started `web_server.py` as its own background
+process in an isolated temp dir, started a `bug_fix` workflow instance
+via its HTTP API (`POST /api/workflow/start`), then - **while that
+server process was still running** - a separate `main_v2.py`-style CLI
+process (`workflow next`, `workflow complete <id> triage`) advanced and
+completed that instance's first step directly against the same
+`data/workflows.json`. The server's own `GET /api/workflows` read
+(`list_instances`/`get_status`, `reload=False` by design) kept showing
+`triage` as `pending` until the server itself performed a write
+(`POST /api/workflow/next`) - at that point it correctly reloaded,
+showed `triage` as `completed` with the CLI's real result attached, and
+advanced to `fix` as the next step, with no double-execution and no
+corruption. Exactly the named, deliberate read-freshness limit above,
+demonstrated end to end rather than just asserted.
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised a
+  fifth time**: the "Team Agent System Daily Improvement" Routine's
+  stored prompt (on claude.ai) is still drifted from
+  `DAILY_ROUTINE_PROMPT.md`. Checkpoints 134-137 already asked for the
+  current `DAILY_ROUTINE_PROMPT.md` content to be re-pasted into the
+  Routine's settings; this session's fired prompt shows it still hasn't
+  happened. Raised via push notification again this session.
+- **Closed this session**: `workflows.py`'s `WorkflowEngine` is now safe
+  against two separate OS processes (the CLI and `web_server.py`, or two
+  CLI invocations) touching `data/workflows.json` at once - no more torn
+  files, no more silently-lost instance creations/step completions/
+  approvals, with read-across-processes freshness named as the
+  deliberate, remaining limit, same as `budgets.py`.
+- **Real, demonstrated risk for a future session, narrowed to two
+  classes** (not policy questions - same bug family, unfixed):
+  `agent_state.py`'s `AgentRegistry` and `performance.py`'s
+  `PerformanceAnalytics` still share the identical pre-fix shape
+  (`budgets.py` and `workflows.py` are now both closed). Lower
+  real-money urgency than the two already fixed (workload counters and
+  quality metrics, not reservations/spend), but the exact same
+  reachable-from-two-processes shape per `README.md`'s `serve` row -
+  each needs its own live repro before a fix, not a mechanical
+  copy-paste.
+- **New research lead, ruled out with reasons** (see `RESEARCH_LOG.md`):
+  no CPython/stdlib security advisory found that touches this project's
+  actual exercised modules (`json`, `fcntl`, `threading`, `pathlib`,
+  `subprocess`, `uuid`, server-side `http.server`); confirmed running
+  Python 3.13.18, itself the current security release.
+- **Policy question, now affecting three files, left to the owner**:
+  whether `data/tasks.lock` (open since checkpoint 128),
+  `data/budgets.lock` (open since checkpoint 137), and
+  `data/workflows.lock` (new this session) should be `.gitignore`d -
+  deliberately left exactly as undecided as the first one, not settled
+  unilaterally a third time piecemeal.
+- All standing policy-question items from checkpoints 42-137's Next
+  Steps remain open and unchanged (token-cost rate, placeholder
+  department heads, `must_approve_over_100k`,
+  `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note, the
+  negation-handling residual limits (by design, per checkpoint 97/98),
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer,
+  whether `OrganizationDecisionMaker` should be wired up or retired,
+  `strategy.py`'s `apply_reallocations()`'s own narrower missing-lock
+  note (still superseded in practice, same as checkpoint 137 left it),
+  and the unconfirmed `gpt-4-turbo` shutdown-date claim - unchanged,
+  still open.
+- Next session's research slice should be slice 1 (model/provider
+  landscape) - re-derive against the full six-slice table before
+  relying on this note.
+
+### Files Modified
+- `workflows.py` - `WorkflowEngine` gained a cross-process `fcntl.flock`
+  (`_locked()`), mirroring `budgets.py`'s checkpoint-137 fix: every
+  instance-mutating method reloads fresh from disk under the lock before
+  it runs, every read-only method takes the lock without discarding
+  in-memory state, and `load()` updates existing `WorkflowInstance`
+  objects in place instead of replacing them.
+- `tests/test_workflow_cross_process_lock.py` - new, two real
+  subprocesses proving the fix (and the preserved in-process-cache
+  behavior) live.
+- `tests/test_workflow_depends_on_enforced.py`,
+  `tests/test_workflow_execute_step_idempotent.py`,
+  `tests/test_workflow_execution_escalation.py` - one-line `.save()`
+  added after a direct field poke each, now required by the fix above.
+- `RESEARCH_LOG.md` - slice 6 (security advisories) re-checked, nothing
+  actionable found.
+- `DAILY_PROGRESS.md` - this checkpoint.
+
+---
+
 # Daily Progress Report - December 25, 2026
 
 ## 🐛 CHECKPOINT 137: BUDGETMANAGER HAD NO CROSS-PROCESS LOCK AT ALL - THE CLI AND THE DASHBOARD CORRUPTED AND LOST EACH OTHER'S SPEND

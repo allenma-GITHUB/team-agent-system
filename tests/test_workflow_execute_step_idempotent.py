@@ -89,6 +89,12 @@ def test_execute_step_does_not_re_execute_an_approved_step():
     instance = engine.create_instance("wf_idempotent_test", {})
     engine.start_instance(instance.instance_id)
     instance.step_status["intake"] = StepStatus.APPROVED  # simulate an approval-gated step
+    # Checkpoint 138's cross-process lock made execute_step() reload the
+    # instance from disk before it runs; an unsaved poke like the one
+    # above is gone the instant that reload happens unless persisted
+    # first - same one-line fix budgets.py's own tests needed at
+    # checkpoint 137 for the identical reason.
+    engine.save()
 
     executor = CountingExecutor()
     ok = engine.execute_step(instance.instance_id, "intake", executor)

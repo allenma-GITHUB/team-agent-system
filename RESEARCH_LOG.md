@@ -18,6 +18,56 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-26 — Slice 6: security advisories (NOTHING ACTIONABLE)
+
+Checkpoint 137's Next Steps pointed to slice 6 directly (no
+re-derivation needed this time - the fixed 3→5→6→1→4→2 cycle is
+unambiguous once slice 5 is the most recent entry, which it was).
+
+Checked CPython/stdlib advisories scoped to the modules this project
+actually exercises, not a generic "any Python CVE" sweep: `json`,
+`fcntl`, `threading`, `pathlib`, `subprocess`, `uuid`, and `http.server`
+(used only as a server in `web_server.py` - `BaseHTTPRequestHandler`/
+`ThreadingHTTPServer` - never as an `http.client` caller).
+
+**This container runs Python 3.13.18** (`python3 --version`), confirmed
+via `WebSearch` to be itself an expedited security release
+(2026-10-25). Its substantive fix: the `ssl` module now blocks the
+compromised eMudhra intermediate CA keys - not reachable here, since
+this project makes no outbound TLS calls by default in mock mode and
+`ssl` is never imported anywhere in the repo. The same release cycle's
+other publicized items (a `tarfile` symlink-extraction CVE; a
+`tempfile.TemporaryDirectory` cleanup race, gh-157579) touch modules
+this project never imports at all (no `tarfile`, no
+`tempfile.TemporaryDirectory` - `BudgetManager`/`WorkflowEngine`'s own
+lock files are opened directly with `open()`, not through `tempfile`).
+
+One real, current CVE surfaced in the broader search -
+**CVE-2025-13836, excessive read buffering DoS in `http.client`** - but
+it's the *client* side of HTTP. This project's only HTTP code is
+`web_server.py` acting as a *server*. The one place an outbound HTTP
+call is even possible, `llm_provider.py`'s optional `requests`-based
+Groq path (`_call_groq()`), is gated behind `try: import requests /
+except ImportError` at module load (llm_provider.py:31-34) and the
+project's zero-dependency default never installs it - this is a
+pre-existing, already-settled pattern (graceful degradation to mock
+when an optional third-party SDK isn't present), not a new finding, and
+not exercised by anything this repo's own test suite or default `mock`
+mode runs.
+
+**Verdict: nothing actionable.** No code change, no dependency change.
+This project's exercised stdlib surface is small and has been stable
+across the last several slice-6 checks (last checked 2026-12-20 per
+checkpoint 120's table) - the next slice-6 pass should re-run this same
+scoped search against whatever modules are newly in use by then, rather
+than widen the search to stdlib modules this project doesn't touch.
+
+Sources: [SUSE-SU-2026:20125-1](https://osv.dev/vulnerability/SUSE-SU-2026:20125-1) (CVE-2025-13836, `http.client`),
+[Python 3.13.18 release](https://www.python.org/downloads/release/python-31318/),
+[Python 3.15.2/3.14.10/3.13.18/3.12.16/3.11.18 announcement](https://discuss.python.org/t/python-3-15-2-3-14-10-3-13-18-3-12-16-and-3-11-18-are-out/109678).
+
+---
+
 ## 2026-12-25 — Slice 5 re-check: observability (OTel GenAI semconv + Langfuse, BOTH UNCHANGED)
 
 Checkpoint 136's Next Steps named slice 4 as next, but said explicitly to

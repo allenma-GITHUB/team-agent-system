@@ -135,6 +135,13 @@ def test_in_order_execution_is_unaffected():
     # directly setting APPROVED so this test only exercises depends_on.
     if not ok:
         instance.step_status["verify"] = StepStatus.APPROVED
+        # Checkpoint 138's cross-process lock made get_next_step() reload
+        # the instance from disk before it runs (so a real second process
+        # never acts on stale state) - a direct, unsaved poke like this one
+        # is gone the moment the next engine call reloads, unless it's
+        # persisted first. Same one-line fix budgets.py's own tests needed
+        # at checkpoint 137 for the identical reason.
+        engine.save()
 
     step = engine.get_next_step(instance.instance_id)
     assert step.step_id == "deploy"
