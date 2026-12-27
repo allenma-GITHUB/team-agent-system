@@ -2,6 +2,8 @@
 Agent State & Profile - Tracks agent identity, performance, and learned preferences.
 Enables autonomous decision-making based on past experience and capabilities.
 """
+import contextlib
+import fcntl
 import json
 import threading
 from dataclasses import dataclass, asdict, field
@@ -225,6 +227,7 @@ class AgentRegistry:
 
     def __init__(self, data_file: str = "data/agent_states.json"):
         self.data_file = Path(data_file)
+        self.lock_file = self.data_file.with_suffix(".lock")
         self.agents: Dict[str, AgentState] = {}
         # Guards register()'s check-then-act (below) AND save() itself -
         # two threads racing to register the same brand-new agent_id for
@@ -240,15 +243,124 @@ class AgentRegistry:
         # comment for the repro). RLock, not Lock, so register()'s
         # already-held lock can call self.save() without deadlocking.
         self._lock = threading.RLock()
-        self.load()
+        # This RLock alone does NOT make cross-PROCESS access safe - it only
+        # ever serializes threads sharing this one Python object, the exact
+        # gap checkpoints 137/138 closed for budgets.py/workflows.py via
+        # fcntl.flock, per README.md's own `serve` row (web_server.py and a
+        # separately-invoked main_v2.py CLI command, each its own process,
+        # each reading and writing the same data/agent_states.json).
+        # Confirmed live here too (see
+        # tests/test_agent_registry_cross_process_lock.py): two real
+        # python3 subprocesses, each a fresh AgentRegistry, each
+        # register()-ing 40 distinct new agent_ids against one shared data
+        # file with no coordination beyond the pre-fix in-process-only
+        # RLock, hit the identical torn-file `JSONDecodeError` checkpoints
+        # 137/138 already proved for budgets.py/workflows.py - and even on
+        # the runs that didn't crash, whichever process's save() landed
+        # last silently overwrote the file with only ITS OWN 40 agents,
+        # dropping the other's 40 outright (40 on disk, not the real 80).
+        #
+        # Fixed the same way (_locked(), below) but NOT identically to
+        # budgets.py/workflows.py's reload: those classes' every mutation
+        # happens inside a method that is itself wrapped in _locked(), so
+        # reloading by overwriting an already-known entry's __dict__ from
+        # disk is always safe - there is no in-memory change to that entry
+        # that could have happened outside the critical section. AgentState
+        # is different: task_executor_v2.py calls add_task()/remove_task()/
+        # record_performance() directly on an AgentState object it already
+        # holds (protected only by that object's own per-instance lock, see
+        # AgentState.__post_init__), with NO registry-level lock held at
+        # all, and only calls registry.save() afterward to persist it. An
+        # overwrite-from-disk reload here would silently discard that exact
+        # unsaved mutation the instant another thread's register() or
+        # save() reloaded in between - a real regression a first draft of
+        # this fix produced before this comment, not a theoretical one.
+        # So _locked()'s reload for this class is MERGE-ONLY: it adds any
+        # agent_id present on disk but not yet in self.agents (so register()
+        # can see a sibling process's new agent before deciding to create
+        # one of its own, and so save() can pick up a sibling's new agents
+        # instead of wiping them out), and leaves every already-known
+        # agent_id's AgentState object completely untouched - see load()'s
+        # own docstring.
+        self._cross_process_depth = 0
+        self._cross_process_handle = None
+        with self._locked():
+            pass
+
+    @contextlib.contextmanager
+    def _locked(self, reload: bool = True):
+        """Acquire both the in-process RLock and a cross-process fcntl
+        lock on `self.lock_file`, so no two processes' save() calls can
+        ever interleave their writes. Every path that can reach save()
+        (register(), save() itself, and the constructor's initial load)
+        goes through this.
+
+        Unlike budgets.py's/workflows.py's `_locked()`, `reload=True` here
+        does a MERGE-ONLY reload (see load()) rather than an overwrite:
+        AgentState fields are routinely mutated directly by callers
+        (task_executor_v2.py's add_task()/remove_task()/
+        record_performance()) outside of any registry-held lock, between
+        a get()/register() call and a later, separate save() call -
+        overwriting an already-known agent's in-memory object from disk on
+        every reload would silently discard that exact in-flight mutation
+        right before it was persisted. Merge-only reload still closes the
+        two real, demonstrated gaps (a sibling process's brand-new
+        agent_id going unseen by register()'s duplicate check, and save()
+        wiping out a sibling's already-saved new agents) without risking
+        that regression. The real, remaining, deliberately-undosed limit:
+        if two different OS processes independently mutate the SAME
+        agent_id's fields (not just add distinct new ones) before either
+        saves, whichever saves last still wins outright for that agent's
+        record - this fix does not add per-field merging, only
+        per-agent-id merging of entries a process didn't know about yet.
+
+        Reentrant across nested calls within this same process/thread
+        (e.g. register() calling self.save() while both are `_locked()`):
+        `_cross_process_depth` tracks nesting the same way threading.RLock
+        already does for `self._lock`, so only the outermost entry
+        actually takes the flock (and, if requested, reloads).
+        """
+        with self._lock:
+            if self._cross_process_depth == 0:
+                self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+                self._cross_process_handle = open(self.lock_file, "a+")
+                fcntl.flock(self._cross_process_handle, fcntl.LOCK_EX)
+                if reload:
+                    self.load()
+            self._cross_process_depth += 1
+            try:
+                yield
+            finally:
+                self._cross_process_depth -= 1
+                if self._cross_process_depth == 0:
+                    fcntl.flock(self._cross_process_handle, fcntl.LOCK_UN)
+                    self._cross_process_handle.close()
+                    self._cross_process_handle = None
 
     def load(self):
-        """Load agent states from file."""
+        """Load agent states from file.
+
+        MERGE-ONLY: an agent_id already present in self.agents is left
+        completely untouched - only an agent_id this process has never
+        seen before gets added. See `_locked()`'s docstring for why this
+        deliberately differs from budgets.py's/workflows.py's load(),
+        which overwrites an already-known entry's fields from disk on
+        every reload. That overwrite is safe there because every mutation
+        to a DepartmentBudget/WorkflowInstance happens inside the same
+        `_locked()` critical section that just reloaded it; it is NOT safe
+        here, because AgentState fields are mutated directly by callers
+        (task_executor_v2.py) outside of any registry-held lock, between a
+        get()/register() call and a later, separate save() call - an
+        overwrite would silently discard that in-flight mutation the
+        instant another thread's register()/save() reloaded in between.
+        """
         if self.data_file.exists():
             with open(self.data_file) as f:
                 data = json.load(f)
                 # Reconstruct AgentState objects from JSON
                 for agent_id, agent_data in data.items():
+                    if agent_id in self.agents:
+                        continue
                     profile_data = agent_data["profile"]
                     profile = AgentProfile(**profile_data)
 
@@ -272,8 +384,20 @@ class AgentRegistry:
                     self.agents[agent_id] = state
 
     def save(self):
-        """Persist agent states to file."""
-        with self._lock:
+        """Persist agent states to file.
+
+        Routed through `_locked()` (reload=True, the default) rather than
+        a bare file write: task_executor_v2.py calls this directly, after
+        mutating an AgentState it already holds, from whichever
+        department-head thread just finished a task - the merge-only
+        reload picks up any agent a sibling OS process has registered and
+        saved since this process last loaded, so this process's own
+        full-dict dump doesn't wipe that agent out (the 40-on-disk-instead-
+        of-80 data loss confirmed live before this fix - see `_locked()`'s
+        own docstring for the demonstrated repro and the narrower,
+        documented limit this does NOT close).
+        """
+        with self._locked():
             self.data_file.parent.mkdir(parents=True, exist_ok=True)
             data = {}
             for agent_id, state in self.agents.items():
@@ -291,12 +415,21 @@ class AgentRegistry:
 
     def register(self, profile: AgentProfile) -> AgentState:
         """Register a new agent or return existing. Double-checked locking:
-        the common case (already registered) never touches the lock."""
+        the common case (already registered) never touches the lock.
+
+        The `_locked()` entry below reloads (merge-only) before the second
+        check, so a sibling OS process's own register() of this exact
+        agent_id since this process last loaded is now visible here too -
+        without this, two processes racing to register the same brand-new
+        agent_id each created and saved their own separate AgentState, and
+        whichever process's save() ran last silently won, orphaning every
+        update the other had already made to the one that lost.
+        """
         if profile.agent_id in self.agents:
             return self.agents[profile.agent_id]
 
-        with self._lock:
-            if profile.agent_id in self.agents:  # another thread may have won the race
+        with self._locked():
+            if profile.agent_id in self.agents:  # a sibling thread or process may have won the race
                 return self.agents[profile.agent_id]
             state = AgentState(profile=profile)
             self.agents[profile.agent_id] = state

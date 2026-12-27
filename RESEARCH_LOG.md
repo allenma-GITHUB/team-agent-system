@@ -18,6 +18,55 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-27 — Slice 1: model/provider landscape (ONE CONFIRMED RISK)
+
+Checkpoint 138's Next Steps pointed to slice 1 directly (the fixed
+3→5→6→1→4→2 cycle, unambiguous once slice 6 was the most recent entry).
+Checked each hardcoded model ID in `llm_provider.py` (`claude-sonnet-5`,
+`claude-opus-5`, `gpt-4o`, `gpt-4-turbo`, `gpt-3.5-turbo`,
+`nvidia/nemotron-3-ultra-550b-a55b`) against each provider's current
+deprecation pages via `WebSearch`.
+
+**Confirmed, no longer "unconfirmed": `gpt-4-turbo`'s OpenAI API shutdown
+date is October 23, 2026 (suggested replacement: `gpt-5.6-sol`) - a date
+that has already passed as of this session (2026-12-27).** Checkpoint
+138's Next Steps (and several before it) carried this exact model ID as
+an "unconfirmed ... claim" for a future session to verify; it's now
+verified, and the news is that it's live, not pending. `_call_openai`/
+`_call_openai_tools` in `llm_provider.py` try `gpt-4o` first and only
+fall to `gpt-4-turbo` if that raises - so a real OpenAI key configured
+today sees no visible symptom *as long as `gpt-4o` itself keeps working*,
+because the fallback that would have masked a `gpt-4o` outage is itself
+already dead. Secondary reporting (not yet confirmed on OpenAI's own
+deprecations page in this session's search results) also names
+`gpt-4o`/`gpt-4o-mini`/`gpt-4.1`/`gpt-4.1-mini` for a January 14, 2027
+retirement - if that holds, the OpenAI path's entire fallback chain goes
+dark within about three weeks of this entry, not just its backup rung.
+**Not fixed this session** (today's one build increment was the
+`AgentRegistry` cross-process lock - see `DAILY_PROGRESS.md`): updating a
+hardcoded model ID is exactly the kind of thing that needs its own
+confirmation pass (what `gpt-5.6-sol` actually is, whether OpenAI's own
+page corroborates the Jan 2027 date) rather than a copy-paste edit buried
+in an unrelated checkpoint. Raised prominently in this checkpoint's Next
+Steps for priority pickup.
+
+No other hardcoded model ID in this search turned up a confirmed
+deprecation: `claude-sonnet-5`/`claude-opus-5` current, no retirement
+found; `nvidia/nemotron-3-ultra-550b-a55b` - no deprecation notice found,
+only unrelated developer-forum reports of account-level 404s on an
+otherwise-listed-as-available hosted endpoint (NVIDIA's own model-info
+page shows 52M hosted API calls over the last 30 days as of August 2026,
+i.e. actively served); `gpt-3.5-turbo` not re-checked this session (not
+on the fallback chain any live code path actually calls - see prior
+entries).
+
+Since real network calls in this project's default mock mode never reach
+any of these providers, this remains an **operational risk, not a live
+defect**: the sole place it would bite is a deployment with a real
+`OPENAI_API_KEY` configured, at the exact moment `gpt-4o` itself errors.
+
+---
+
 ## 2026-12-26 — Slice 6: security advisories (NOTHING ACTIONABLE)
 
 Checkpoint 137's Next Steps pointed to slice 6 directly (no

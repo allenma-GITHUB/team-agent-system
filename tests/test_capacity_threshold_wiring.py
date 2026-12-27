@@ -46,7 +46,24 @@ def test_recommend_actions_agrees_with_is_over_capacity_at_the_boundary():
     is_over_capacity(), not a second, independent copy of the same `>=`."""
     print_section("1. recommend_actions() Uses is_over_capacity(), Not Its Own Copy")
 
-    registry = AgentRegistry(data_file="data/test_capthresh_agents.json")
+    # A separate data file from the module-level `agent_registry` below,
+    # not a second instance on the same path: AgentRegistry.register()/
+    # save() now take a cross-process flock and merge-reload from disk
+    # (see agent_state.py's AgentRegistry._locked()) specifically so two
+    # instances sharing one file DO see each other's new agents - sharing
+    # this throwaway "capthresh_edge" registration with the module-level
+    # registry used below would make it a real, visible delegation
+    # candidate for test_capacity_check_trace_reports_over_capacity_truthfully(),
+    # which deliberately registers its own departments one at a time so
+    # they are never candidates for each other (see that test's own
+    # comment). Confirmed live: before this split, sharing the one file
+    # made that test's busy_agent.run() emit a second "capacity_check"
+    # trace (a real delegation attempt against the now-visible
+    # "capthresh_edge" agent), failing its own `len(events) == 1` assert -
+    # the correct, intended result of closing the cross-process gap, not
+    # a bug in that fix, but this test's unrelated registration needs its
+    # own isolated file to avoid tripping it.
+    registry = AgentRegistry(data_file="data/test_capthresh_edge_agents.json")
     registry.register(AgentProfile(
         agent_id="capthresh_at_edge", name="Edge Agent", agent_type="ManagerAgent",
         department="capthresh_edge", expertise_areas=["ops"], skill_level=3,
@@ -149,7 +166,9 @@ def main():
     print("=" * 60 + "\n")
 
     import pathlib
-    for f in ["data/test_capthresh_agents.json", "data/test_capthresh_budgets.json",
+    for f in ["data/test_capthresh_agents.json", "data/test_capthresh_agents.lock",
+              "data/test_capthresh_edge_agents.json", "data/test_capthresh_edge_agents.lock",
+              "data/test_capthresh_budgets.json", "data/test_capthresh_budgets.lock",
               "data/test_capthresh_metrics.json"]:
         pathlib.Path(f).unlink(missing_ok=True)
 
