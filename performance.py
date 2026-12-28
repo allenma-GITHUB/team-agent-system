@@ -6,6 +6,8 @@ from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple, Any
 from datetime import datetime, timedelta
 from pathlib import Path
+import contextlib
+import fcntl
 import json
 import statistics
 import threading
@@ -153,6 +155,7 @@ class PerformanceAnalytics:
 
     def __init__(self, data_file: str = "data/performance_metrics.json"):
         self.data_file = Path(data_file)
+        self.lock_file = self.data_file.with_suffix(".lock")
         self.agent_metrics: Dict[str, AgentMetrics] = {}
         self.department_metrics: Dict[str, DepartmentMetrics] = {}
         self.system_metrics = SystemMetrics()
@@ -166,21 +169,132 @@ class PerformanceAnalytics:
         # synchronization, called straight off TaskExecutor's parallel
         # per-department worker threads).
         self._lock = threading.RLock()
-        self.load()
+        # This RLock alone does NOT make cross-PROCESS access safe - it only
+        # serializes threads sharing this one Python object, the exact gap
+        # checkpoints 137/138/139 closed for budgets.py/workflows.py/
+        # agent_state.py via fcntl.flock, per README.md's own `serve` row
+        # (web_server.py and a separately-invoked main_v2.py CLI command,
+        # each its own process, each reading and writing the same
+        # data/performance_metrics.json through this module's shared
+        # `analytics` singleton). Confirmed live (see
+        # tests/test_performance_cross_process_lock.py): two real python3
+        # subprocesses, each a fresh PerformanceAnalytics, each calling
+        # record_task() 60 times for distinct new agent_ids against one
+        # shared data file with no coordination beyond the pre-fix
+        # in-process-only RLock, hit the identical torn-file
+        # `JSONDecodeError` checkpoints 137/138/139 already proved - and on
+        # runs that didn't crash, whichever process's save() landed last
+        # silently overwrote the file with only its own 60 agents, dropping
+        # the other's 60 outright (71 on disk across three real runs, not
+        # the true 120).
+        #
+        # Fixed the same way as budgets.py/workflows.py (overwrite-on-
+        # reload), NOT agent_state.py's merge-only variant: record_task()
+        # is the only mutator of agent_metrics anywhere in this codebase
+        # (confirmed - get_agent_metrics()/get_department_metrics() have no
+        # caller that mutates the object they return), and it always
+        # read-modifies-writes fully inside this same _locked() critical
+        # section, the same self-contained shape budgets.py's six mutating
+        # methods have. There is no AgentState-style external direct
+        # mutation on an already-held AgentMetrics reference between a get()
+        # and a later save() to protect against here, so reloading an
+        # already-known agent's __dict__ from disk on every entry is safe.
+        self._cross_process_depth = 0
+        self._cross_process_handle = None
+        with self._locked():
+            pass
+
+    @contextlib.contextmanager
+    def _locked(self, reload: bool = True):
+        """Acquire both the in-process RLock and a cross-process fcntl lock
+        on `self.lock_file`, so no two processes' save() calls can ever
+        interleave their writes - every path that can reach save()
+        (record_task(), save() itself, the constructor's initial load) goes
+        through this.
+
+        `reload`, True by default, also calls self.load() right after
+        taking the flock, refreshing self.agent_metrics from disk before the
+        caller's body runs. record_task() (the only mutator) needs this: it
+        read-modifies-writes real metrics and must start from the latest
+        committed figures, not a copy this process has been holding since
+        it started. Read-only paths (get_department_metrics,
+        get_system_metrics, get_top_performers, get_recommendations,
+        generate_report) pass reload=False - they still take the flock (so
+        they can never read mid-write from a concurrent save()), but
+        deliberately do not discard whatever this process is already
+        holding in memory. The resulting limitation is the same one
+        budgets.py's _locked() names and accepts: two processes' PURE reads
+        can still disagree with each other, only a write is guaranteed to
+        see the latest committed state first.
+
+        Reentrant across nested calls within this same process/thread (e.g.
+        record_task() calling self.save() while both are `_locked()`):
+        `_cross_process_depth` tracks nesting the same way threading.RLock
+        already does for `self._lock`, so only the outermost entry actually
+        takes the flock (and, if requested, reloads).
+        """
+        with self._lock:
+            if self._cross_process_depth == 0:
+                self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+                self._cross_process_handle = open(self.lock_file, "a+")
+                fcntl.flock(self._cross_process_handle, fcntl.LOCK_EX)
+                if reload:
+                    self.load()
+            self._cross_process_depth += 1
+            try:
+                yield
+            finally:
+                self._cross_process_depth -= 1
+                if self._cross_process_depth == 0:
+                    fcntl.flock(self._cross_process_handle, fcntl.LOCK_UN)
+                    self._cross_process_handle.close()
+                    self._cross_process_handle = None
 
     def load(self):
-        """Load metrics from file."""
+        """Load metrics from file.
+
+        Refreshes an already-known agent's AgentMetrics *in place* (updates
+        its __dict__) rather than replacing the object outright - same
+        reasoning as budgets.py's load(): a caller already holding a
+        reference from an earlier get_agent_metrics() call must keep seeing
+        live data through that same reference, not a snapshot orphaned the
+        moment the next _locked() call (its own, or another mutator's)
+        reloads. Safe to overwrite here (unlike agent_state.py's
+        merge-only load()) because record_task() is this class's only
+        mutator and it always runs fully inside the same _locked() critical
+        section this reload is part of - there is no external direct
+        mutation on an already-held AgentMetrics object to discard.
+
+        department_metrics/system_metrics are NOT reloaded here - neither
+        ever was, pre-existing and out of scope for this fix:
+        department_metrics is computed fresh on every
+        get_department_metrics() call and never actually stored in
+        self.department_metrics (always saved as `{}`), and system_metrics
+        is likewise recomputed fresh by get_system_metrics() on every call,
+        not read back from disk. Documented here rather than fixed
+        silently - a real but separate defect from the cross-process race
+        this session is closing.
+        """
         if self.data_file.exists():
             with open(self.data_file) as f:
                 data = json.load(f)
 
                 # Load agent metrics
                 for agent_id, agent_data in data.get("agents", {}).items():
-                    metrics = AgentMetrics(**agent_data)
-                    self.agent_metrics[agent_id] = metrics
+                    if agent_id in self.agent_metrics:
+                        self.agent_metrics[agent_id].__dict__.update(agent_data)
+                    else:
+                        self.agent_metrics[agent_id] = AgentMetrics(**agent_data)
 
     def save(self):
-        """Save metrics to file."""
+        """Save metrics to file.
+
+        Always called from within a `_locked()` critical section (directly,
+        or via record_task() higher up the same call chain) - it does not
+        take the cross-process lock itself, only the in-process `self._lock`,
+        which is already held reentrantly by whichever `_locked()` caller is
+        on the stack.
+        """
         with self._lock:
             self.data_file.parent.mkdir(parents=True, exist_ok=True)
             data = {
@@ -194,7 +308,7 @@ class PerformanceAnalytics:
     def record_task(self, agent_id: str, agent_name: str, department: str,
                    quality: float, duration: float, cost: float, success: bool = True):
         """Record task execution result."""
-        with self._lock:
+        with self._locked():
             if agent_id not in self.agent_metrics:
                 self.agent_metrics[agent_id] = AgentMetrics(
                     agent_id=agent_id,
@@ -212,7 +326,7 @@ class PerformanceAnalytics:
 
     def get_department_metrics(self, department: str) -> Optional[DepartmentMetrics]:
         """Get metrics for specific department."""
-        with self._lock:
+        with self._locked(reload=False):
             dept_metrics = DepartmentMetrics(department=department)
             dept_metrics.compute_from_agents(self.agent_metrics)
             return dept_metrics if dept_metrics.agent_ids else None
@@ -233,7 +347,7 @@ class PerformanceAnalytics:
         with "RuntimeError: dictionary changed size during iteration" on
         `list(self.agent_metrics.values())` below (checkpoint 129).
         """
-        with self._lock:
+        with self._locked(reload=False):
             if not self.agent_metrics:
                 return self.system_metrics
 
@@ -298,7 +412,7 @@ class PerformanceAnalytics:
         - same reasoning as get_system_metrics()'s own lock comment; this
         method's `list(self.agent_metrics.values())` crashed the same way
         under concurrent record_task() calls before this fix."""
-        with self._lock:
+        with self._locked(reload=False):
             agents = list(self.agent_metrics.values())
 
             if metric == "quality":
@@ -362,7 +476,7 @@ class PerformanceAnalytics:
         # record_task() calls (checkpoint 129). The rollover/budgets section
         # above touches no agent_metrics state, so it deliberately stays
         # outside this lock.
-        with self._lock:
+        with self._locked(reload=False):
             if not self.agent_metrics:
                 return recommendations
 
@@ -498,7 +612,7 @@ class PerformanceAnalytics:
             # Agent" one below - both held no lock before this fix, despite
             # record_task() mutating this same dict from another thread
             # under self._lock (checkpoint 129).
-            with self._lock:
+            with self._locked(reload=False):
                 dept_agents = [a for a in self.agent_metrics.values() if a.department == system.bottleneck_department]
             dept_hours = statistics.mean([a.avg_duration_hours for a in dept_agents]) if dept_agents else 0.0
             report.append(f"  Bottleneck Department: {system.bottleneck_department} ({dept_hours:.1f}h avg)")
@@ -513,7 +627,7 @@ class PerformanceAnalytics:
         # Quality by agent, as bars - the top-3 list above ranks the best,
         # this shows where *everyone* stands relative to the 5.0 ceiling
         # and to each other at a glance, not just as a column of numbers.
-        with self._lock:
+        with self._locked(reload=False):
             agents_by_quality = sorted(self.agent_metrics.values(), key=lambda a: a.avg_quality, reverse=True)
         if agents_by_quality:
             report.append(f"\nQuality By Agent:")

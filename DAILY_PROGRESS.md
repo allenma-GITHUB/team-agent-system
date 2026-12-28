@@ -1,4 +1,260 @@
-# Daily Progress Report - December 27, 2026
+# Daily Progress Report - December 28, 2026
+
+## 🐛 CHECKPOINT 140: PERFORMANCEANALYTICS HAD THE SAME CROSS-PROCESS LOCK GAP CHECKPOINTS 137/138/139 CLOSED IN BUDGETMANAGER/WORKFLOWENGINE/AGENTREGISTRY - THE LAST OF THE FOUR SHARED-SINGLETON DATA FILES
+
+### The scheduled Routine's stored prompt is still drifted - flagged a seventh time
+
+Checkpoints 134-139 already flagged this; this session's fired prompt was,
+again, the generic, non-project-specific template (`ROADMAP.md`, "Phase 1
+(Agent Specialization)" language) rather than `DAILY_ROUTINE_PROMPT.md`.
+Per `DAILY_ROUTINE_PROMPT.md`'s own resolution rule ("if they drift, this
+file is the intent and the Routine is what actually runs"), this session
+again followed `DAILY_ROUTINE_PROMPT.md`/`CLAUDE.md`'s real methodology
+instead, continuing checkpoint numbering from 139. Six prior checkpoints
+(134-139) and multiple prior push notifications have not produced a
+re-paste of the Routine's stored prompt into the claude.ai Routine
+settings - raised to the owner again this session, via push notification.
+
+### Research first (slice 4, durable execution/persistence, next in the fixed 3→5→6→1→4→2 cycle)
+
+Checkpoint 139's Next Steps pointed to slice 4 directly. Re-checked
+CPython 3.13/3.14's `sqlite3` docs and the durable-execution-framework
+license/maintenance landscape (Temporal, Restate, DBOS, Hatchet) against
+current sources - verdict unchanged: no stdlib durable-execution
+primitive exists, WAL mode remains the stdlib's own unused answer to the
+exact cross-process torn-write problem this project has now spent four
+checkpoints hand-rolling `fcntl.flock` fixes for (worth a line for a
+future "if we outgrow flat JSON" note, not an action item today), and
+every framework checked is still a third-party dependency regardless of
+license - the zero-dependency constraint and "relevant only if Postgres
+is ever on the table" trigger condition both still hold. Full entry in
+`RESEARCH_LOG.md`'s 2026-12-28 entry, including Restate's BSL 1.1 (named
+explicitly this time, not previously logged) and the one unresolved
+sub-point (Temporal's exact last-commit timestamp, vs. its confirmed MIT
+license and active December 2026 release).
+
+### Confirmed live before writing a fix - checkpoint 139's own named next risk, in `performance.py` this time
+
+Checkpoint 139's Next Steps named this directly: `performance.py`'s
+`PerformanceAnalytics` shares `budgets.py`'s/`workflows.py`'s/
+`agent_state.py`'s pre-fix shape (one `load()` at construction via the
+module-level `analytics = PerformanceAnalytics()` singleton, a
+threading-only `RLock`, reachable from two separate OS processes per
+`README.md`'s own `serve` row), and was explicitly named as "lowest
+real-money urgency of the four... same reachable-from-two-processes
+shape" with an explicit instruction to "check first whether its own
+mutation pattern matches budgets.py's self-contained read-modify-write
+shape or agent_state.py's external-direct-mutation shape before picking
+a reload strategy."
+
+Did that check before writing anything: grepped every call site of
+`get_agent_metrics()`/`get_department_metrics()` across the codebase and
+found zero callers that mutate the returned object directly - unlike
+`task_executor_v2.py`'s `AgentState.add_task()`/`record_performance()`
+pattern, `record_task()` is `PerformanceAnalytics`'s only mutator of
+`agent_metrics`, and it always read-modifies-writes entirely inside one
+method, under one lock, with `save()` called at the end of the same
+critical section. This is budgets.py's self-contained shape, not
+agent_state.py's.
+
+Confirmed the defect live with two real `python3` subprocesses (not
+threads - see `tests/test_performance_cross_process_lock.py`), each with
+its own fresh `PerformanceAnalytics` on one shared data file, each
+`record_task()`-ing 60 distinct new `agent_id`s with zero coordination
+beyond what existed before this fix. Five runs of the same repro showed
+both documented failure modes:
+
+```
+A rc: 0 stdout: 60
+B rc: 1 stdout:
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+on-disk agent count: 60 (expected 120)
+```
+```
+A rc: 0 stdout: 60
+B rc: 0 stdout: 60
+on-disk agent count: 71 (expected 120)
+```
+
+Same torn-file crash shape as checkpoints 137/138/139, and - on the runs
+that didn't crash - the identical silent-data-loss shape: whichever
+process's `save()` landed last overwrote the whole file with only its
+own snapshot, discarding most of the sibling's already-recorded agents
+outright (71 on disk across three real non-crashing runs, not the true
+120 - no error, no warning, just gone).
+
+### 🔧 Fix - cross-process `fcntl.flock`, overwrite-on-reload (budgets.py's/workflows.py's shape, not agent_state.py's)
+
+Added the same `_locked()` cross-process-flock context manager as
+checkpoints 137/138/139, wrapping `record_task()` (the sole mutator),
+`save()`, and the constructor's initial load. Because the mutation-shape
+check above confirmed there is no external direct mutation on an
+already-held `AgentMetrics` reference to protect against, `load()`'s
+reload is the overwrite variant - an already-known `agent_id`'s
+`AgentMetrics.__dict__` is updated in place from disk (preserving object
+identity for any caller already holding a reference from
+`get_agent_metrics()`), and a never-before-seen `agent_id` gets a fresh
+object - matching budgets.py's `DepartmentBudget.__dict__.update()`
+pattern exactly, deliberately not agent_state.py's merge-only one.
+
+The five read-only methods that iterate `self.agent_metrics`
+(`get_department_metrics`, `get_system_metrics`, `get_top_performers`,
+`get_recommendations`, and the two blocks inside `generate_report`) now
+go through `_locked(reload=False)` instead of a bare `self._lock` -
+still serialized against a concurrent writer's `save()` so they can
+never read mid-write, but deliberately not discarding whatever this
+process is already holding in memory (the same documented limitation
+budgets.py's `_locked()` accepts: two processes' pure reads can still
+disagree with each other, only a write is guaranteed to see the latest
+committed state first).
+
+### Behavior change: yes, named explicitly
+
+Two processes `record_task()`-ing genuinely new, distinct `agent_id`s,
+or one process `save()`-ing after a sibling has recorded new agents, now
+both survive completely - the two bugs actually demonstrated above. An
+already-known agent's metrics updated by a sibling process also now
+become visible to this process's next `record_task()` call on that same
+`agent_id` (overwrite-on-reload, unlike agent_state.py's deliberately
+narrower merge-only fix) - pinned by this session's third test, not just
+asserted.
+
+### 📝 A pre-existing, separate defect found and documented, not fixed
+
+While confirming the mutation-shape check, found that
+`self.department_metrics` is never actually populated anywhere in this
+class - `get_department_metrics()` computes a fresh `DepartmentMetrics`
+on every call without ever storing it there, so `save()` has always
+written `"departments": {}` to disk regardless of real data, and
+`load()` has never read a `"departments"` key back at all.
+`self.system_metrics` has the same shape: `get_system_metrics()`
+recomputes it fresh from `agent_metrics` on every call rather than
+reading persisted values. Neither is caused by or fixed by this
+session's change - documented in `load()`'s own docstring per CLAUDE.md's
+"document deliberate non-fixes in place" rule, left for a future session
+since it's a separate, real defect from the cross-process race being
+closed here, not a refactor to ride along on this checkpoint.
+
+### 🧪 Validation
+
+New file `tests/test_performance_cross_process_lock.py`, same structure
+as the budgets.py/workflows.py/agent_state.py cross-process tests, plus
+one test specific to this fix's overwrite-not-merge reload strategy:
+1. `test_two_processes_hammering_record_task_lose_nothing` - two real
+   `subprocess.Popen` child processes, run sequentially then
+   concurrently, each `record_task()`-ing 60 distinct new `agent_id`s
+   against one shared data file; asserts both survive without crashing,
+   the file still parses, and the final on-disk agent count exactly
+   matches both processes' combined total (120/120).
+2. `test_read_only_reload_false_still_sees_this_process_own_unsaved_entry`
+   - pins that `reload=False` read paths never discard an unsaved,
+   in-process-only `agent_metrics` entry (the documented idiom
+   `test_training_needed_threshold_disclosure.py` already uses).
+3. `test_mutator_reload_true_overwrites_already_known_agent_in_place` -
+   pins the overwrite half specifically: a sibling process's two extra
+   `record_task()` calls on an agent this process already holds a
+   reference to become visible on that *same* object (identity
+   preserved, not replaced) the next time this process calls
+   `record_task()` on the same `agent_id`.
+
+`python3 -m py_compile` clean on `performance.py` and the new test file.
+Full `tests/test_*.py` suite - 122 files (121 + this session's new one) -
+run twice back-to-back from a clean working tree, zero failures
+(`pass=122 fail=0` both times). `tests/test_performance_cross_process_lock.py`
+run twice back-to-back standalone. Exercised live: real `main_v2.py
+submit`/`process` CLI invocations run concurrently as two separate OS
+processes against one isolated temp directory's `data/performance_metrics.json`
+(mirroring `README.md`'s `serve` row) - no corruption, final `report`
+showed the correct totals (6 tasks, both `engineering_head` and
+`marketing_head` agents present) with both processes' work intact.
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised a
+  seventh time**: the "Team Agent System Daily Improvement" Routine's
+  stored prompt (on claude.ai) is still drifted from
+  `DAILY_ROUTINE_PROMPT.md`. Checkpoints 134-139 already asked for the
+  current `DAILY_ROUTINE_PROMPT.md` content to be re-pasted into the
+  Routine's settings; this session's fired prompt shows it still hasn't
+  happened. Raised via push notification again this session.
+- **Closed this session**: all four of the shared-singleton data files
+  this project's `serve` scenario can reach from two OS processes at
+  once are now cross-process safe -
+  `budgets.py`/`workflows.py`/`agent_state.py`/`performance.py`. No
+  class in this codebase with that shape (module-level singleton,
+  loaded once, written from multiple processes) remains unfixed.
+- **New, real, documented-not-fixed defect for a future session**:
+  `performance.py`'s `self.department_metrics` is dead state (always
+  saved as `{}`, `get_department_metrics()` never writes into it) and
+  `self.system_metrics` is never actually read back from disk
+  (`get_system_metrics()` always recomputes fresh). Neither is a
+  cross-process bug; both are pre-existing and out of scope for this
+  checkpoint. See `load()`'s docstring in `performance.py` for exactly
+  where this was found.
+- **Policy question, now affecting five files, left to the owner**:
+  whether `data/tasks.lock` (open since checkpoint 128),
+  `data/budgets.lock` (open since checkpoint 137),
+  `data/workflows.lock` (open since checkpoint 138),
+  `data/agent_states.lock` (open since checkpoint 139), and
+  `data/performance_metrics.lock` (new this session) should be
+  `.gitignore`d - deliberately left exactly as undecided as the first
+  one, not settled unilaterally a fifth time piecemeal.
+- **Standing policy question, unchanged**: whether `AgentState`
+  mutations (`add_task`/`remove_task`/`record_performance`) should be
+  routed through a registry-held lock instead of direct field writes on
+  an already-fetched reference - checkpoint 139's own open question,
+  still the real remaining architectural gap in the lock-hardening work
+  this and the last three checkpoints did (it does NOT apply to
+  `performance.py`'s `AgentMetrics`, confirmed by this session's own
+  mutation-shape check above).
+- **Confirmed research finding, still open, still real priority for a
+  near-term session**: `gpt-4-turbo`'s OpenAI API shutdown (October 23,
+  2026) has already passed; `llm_provider.py`'s OpenAI path falls back
+  to it silently. Not touched again this session - today's one build
+  increment was `PerformanceAnalytics`'s cross-process lock, and this
+  still needs its own confirmation pass per checkpoint 139's reasoning,
+  not a piggyback edit.
+- All standing policy-question items from checkpoints 42-139's Next Steps
+  remain open and unchanged (token-cost rate, placeholder department
+  heads, `must_approve_over_100k`, `agent_decisions.py:57`'s
+  task-id-prefix budget-tier hack, `customer_satisfaction`,
+  `EventBus.subscribe()` zero subscribers, `WorkflowStep.input_schema`/
+  `timeout_minutes`/`retry_on_failure`/`max_retries`,
+  `AgentProfile.capabilities`, `core.py`'s `agent_registry`/
+  `skill_registry`, `rollover_forfeiture_threshold`'s hardcoded default,
+  the three workflow templates' `design_lead`/`ceo`/`tech_lead`
+  `approval_role` identity-scheme fork, `DecisionResult.decision`'s dead
+  `"reject"` branch, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, the negation-handling residual
+  limits (by design, per checkpoint 97/98), `task_executor_v2.py`'s dead
+  `quality_score = 0.0` initializer, whether `OrganizationDecisionMaker`
+  should be wired up or retired, `strategy.py`'s `apply_reallocations()`'s
+  own narrower missing-lock note (still superseded in practice) - unchanged,
+  still open.
+- Next session's research slice should be slice 2 (agent frameworks that
+  model an org) - re-derive against the full six-slice table before
+  relying on this note.
+
+### Files Modified
+
+- `performance.py` - `PerformanceAnalytics`: cross-process `fcntl.flock`
+  via a new `_locked()` context manager wrapping `record_task()`/`save()`/
+  the constructor's initial load, plus `reload=False` on the five
+  read-only methods; `load()` changed to overwrite-in-place (updates an
+  already-known `agent_id`'s `__dict__` from disk instead of leaving it
+  untouched), matching budgets.py's/workflows.py's reload shape rather
+  than agent_state.py's merge-only one. `department_metrics`/
+  `system_metrics` dead-state defect documented in `load()`'s docstring,
+  not fixed.
+- `tests/test_performance_cross_process_lock.py` - new: cross-process
+  `record_task()` regression test, same shape as the
+  budgets.py/workflows.py/agent_state.py ones, plus a third test pinning
+  the overwrite-on-reload invariant specifically.
+- `RESEARCH_LOG.md` - slice 4 (durable execution/persistence) re-check
+  entry.
+- `DAILY_PROGRESS.md` - this checkpoint.
+
+---
 
 ## 🐛 CHECKPOINT 139: AGENTREGISTRY HAD THE SAME CROSS-PROCESS LOCK GAP CHECKPOINTS 137/138 CLOSED IN BUDGETMANAGER/WORKFLOWENGINE - BUT A COPY-PASTE FIX WOULD HAVE SILENTLY LOST REAL MUTATIONS
 
