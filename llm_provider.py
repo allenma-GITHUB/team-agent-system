@@ -38,6 +38,24 @@ except ImportError:
 class LLMProvider:
     """Routes tasks to available LLM providers."""
 
+    # Single source of truth for which OpenAI model IDs to try, in order,
+    # shared by both _call_openai (plain generate()) and _call_openai_tools
+    # (tool-calling turns). Before this fix each method kept its own
+    # separate list, and that duplication is exactly how a dead model
+    # outlived its removal from only one of the two: this project's own
+    # research (RESEARCH_LOG.md, 2026-12-27 and 2026-12-29 entries)
+    # confirmed gpt-4-turbo and gpt-3.5-turbo both shut down on OpenAI's
+    # API on 2026-10-23, and gpt-4o/gpt-4.1/gpt-4o-mini/gpt-4.1-mini are
+    # confirmed on OpenAI's own deprecations page to shut down 2027-01-14
+    # (replacement: gpt-6-luna) - as of this commit (2026-12-29) two of
+    # the three models the old list tried were already dead and the third
+    # had 16 days left. A single shared tuple means a future retirement
+    # only needs removing from one place.
+    OPENAI_MODELS_TO_TRY = (
+        ("gpt-6-sol", "GPT-6 Sol"),
+        ("gpt-6-luna", "GPT-6 Luna (fast, cheap)"),
+    )
+
     def __init__(self):
         self.load_env()
         self.detect_providers()
@@ -176,11 +194,7 @@ class LLMProvider:
 
     def _call_openai(self, prompt: str, task_type: str = "general") -> Dict[str, Any]:
         """Call OpenAI API with model fallback."""
-        models_to_try = [
-            ("gpt-4o", "GPT-4o (Recommended)"),
-            ("gpt-4-turbo", "GPT-4 Turbo"),
-            ("gpt-3.5-turbo", "GPT-3.5 Turbo (Fast, cheap)"),
-        ]
+        models_to_try = self.OPENAI_MODELS_TO_TRY
 
         client = openai.OpenAI(
             api_key=os.getenv("OPENAI_API_KEY"),
@@ -424,7 +438,7 @@ class LLMProvider:
         )
 
         last_error = None
-        for model, model_name in (("gpt-4o", "GPT-4o"), ("gpt-4-turbo", "GPT-4 Turbo")):
+        for model, model_name in self.OPENAI_MODELS_TO_TRY:
             try:
                 response = client.chat.completions.create(
                     model=model,

@@ -1,3 +1,204 @@
+# Daily Progress Report - December 29, 2026
+
+## 🐛 CHECKPOINT 141: `_CALL_OPENAI`'S FALLBACK CHAIN HAD TWO DEAD MODELS OUT OF THREE AND THE THIRD HAD 16 DAYS LEFT - CHECKPOINT 139'S FLAGGED RISK, NOW CONFIRMED AND FIXED
+
+### The scheduled Routine's stored prompt is still drifted - flagged an eighth time
+
+Checkpoints 134-140 already flagged this; this session's fired prompt was
+again the generic, non-project-specific template (`ROADMAP.md`, "Phase 1
+(Agent Specialization)" language) rather than `DAILY_ROUTINE_PROMPT.md`.
+Per `DAILY_ROUTINE_PROMPT.md`'s own resolution rule, this session again
+followed `DAILY_ROUTINE_PROMPT.md`/`CLAUDE.md`'s real methodology instead,
+continuing checkpoint numbering from 140. Seven prior checkpoints and
+several prior push notifications have not produced a re-paste of the
+Routine's stored prompt into the claude.ai Routine settings. Not raised
+again via push notification this session on its own - see Next Steps;
+folding it into the one notification this session already needed to send
+rather than sending an eighth near-duplicate ping about the same
+unactionable-from-inside-a-session item.
+
+### Research first: re-confirmed checkpoint 139's open risk, then slice 2
+
+Checkpoint 140's Next Steps named this directly: `gpt-4-turbo`'s confirmed
+Oct 23, 2026 OpenAI shutdown, plus a secondary, *unconfirmed* report that
+`gpt-4o`/`gpt-4o-mini`/`gpt-4.1`/`gpt-4.1-mini` would retire Jan 14, 2027,
+"still open, still real priority for a near-term session." Checked
+directly this session rather than carrying the "unconfirmed" label another
+day: `WebSearch` against OpenAI's own `developers.openai.com/api/docs/
+deprecations` page (direct `WebFetch` failed - that host is outside this
+session's allowed network domains - so this relies on the search engine's
+quoted snippets of that page, corroborated by four independent secondary
+sources). **Confirmed, not still "unconfirmed": `gpt-4o`, `gpt-4.1`,
+`gpt-4o-mini`, and `gpt-4.1-mini` all retire from the OpenAI API on
+January 14, 2027** - 16 days from this session's date (2026-12-29) -
+with `gpt-6-luna` as OpenAI's own recommended replacement. Also newly
+confirmed this session (checkpoint 139 never checked it): **`gpt-3.5-turbo`
+shut down the same day as `gpt-4-turbo`, Oct 23, 2026** - already past.
+Full findings, sources, and the slice-2 ("agent frameworks modeling an
+org" - still no) entry the rotation also called for this session are in
+`RESEARCH_LOG.md`'s 2026-12-29 entry.
+
+**What that means for this specific codebase**: `llm_provider.py`'s
+`_call_openai`'s three-model fallback chain was `[gpt-4o, gpt-4-turbo,
+gpt-3.5-turbo]`. As of this session, **two of those three were already
+dead and the third had 16 days left.** This is exactly the "a deprecation
+degrades the whole system to mock silently" operational risk
+`DAILY_ROUTINE_PROMPT.md`'s research section names as the standing reason
+to check this slice - materialized, not hypothetical, the moment anyone
+configures a real `OPENAI_API_KEY` against this code as it stood.
+
+### 🔧 Fix - replaced the dead/dying lineup, and closed the duplication that let it drift
+
+Confirmed the duplication first: `_call_openai_tools` kept its *own*,
+separately-hardcoded two-model tuple (`[gpt-4o, gpt-4-turbo]`) rather than
+sharing `_call_openai`'s three-model list - the two had already drifted
+from each other before this session touched either. That duplication is
+exactly how a model can be fixed in one call site and silently stay dead
+in the other, so the fix addresses the duplication, not just the model
+names:
+
+- Added `LLMProvider.OPENAI_MODELS_TO_TRY`, one class-level tuple now read
+  by both `_call_openai` and `_call_openai_tools` (confirmed via
+  `inspect.getsource` in the new test - see Validation).
+- Lineup replaced with `[gpt-6-sol, gpt-6-luna]` - both confirmed current,
+  documented model IDs on OpenAI's own model-docs pages (checked directly
+  via `WebSearch`, not assumed from the deprecation table's name alone).
+  Order preserved from the pre-fix intent (capable model tried first, a
+  cheaper/faster model as the explicit fallback) - not a new policy.
+- `gpt-4o` was deliberately dropped entirely rather than kept as a
+  transitional first attempt even though it has 16 days of life left:
+  per `CLAUDE.md`'s "prefer an honest limitation to a convenient fiction,"
+  there is no reason to spend a call on a model OpenAI's own page already
+  recommends migrating off of today, and doing so would only have
+  re-created the identical problem on January 14.
+- `gpt-3.5-turbo`/`gpt-4-turbo` removed outright (already dead, not a
+  transitional case at all).
+
+**Anthropic's model list (`claude-sonnet-5`/`claude-opus-5`) and Nvidia's
+(`nemotron-3-ultra-550b-a55b`) were not touched** - checkpoint 139's
+research found no deprecation notice for either, and today's research
+pass was scoped to following up the one specific open item checkpoint 140
+named, not re-auditing every provider from scratch.
+
+### Behavior change: yes, named explicitly
+
+Any real deployment with a configured `OPENAI_API_KEY` now calls
+`gpt-6-sol`/`gpt-6-luna` instead of `gpt-4o`/`gpt-4-turbo`/`gpt-3.5-turbo`.
+This container has neither an Anthropic nor an OpenAI key (confirmed via
+`python3 -c "import openai"` → `ModuleNotFoundError` - the package itself
+isn't installed, so `HAS_OPENAI` is always `False` here and `_call_openai`/
+`_call_openai_tools` can never run in this environment), so the mock path
+remains the only one this session - or CI - can actually exercise live;
+this is the same constraint `test_tool_message_translation.py`'s header
+already documents for the translation functions.
+
+### 🧪 Validation
+
+New file `tests/test_openai_model_deprecation.py` (pure data/source
+inspection, not a live API call - the same constraint noted above rules
+a live call out):
+1. `test_no_retired_model_id_in_the_openai_lineup` - asserts none of the
+   six now-confirmed-retired IDs (`gpt-4-turbo`, `gpt-3.5-turbo`, `gpt-4o`,
+   `gpt-4.1`, `gpt-4o-mini`, `gpt-4.1-mini`) appear in
+   `LLMProvider.OPENAI_MODELS_TO_TRY`.
+2. `test_both_openai_call_sites_share_one_model_list` - `inspect.getsource`
+   on both `_call_openai` and `_call_openai_tools`, asserting both
+   reference `OPENAI_MODELS_TO_TRY` rather than a private literal - pins
+   the single-source-of-truth fix, not just the new model names, so the
+   two call sites can't drift apart again unnoticed.
+3. `test_fallback_order_is_capable_model_then_cheap_fallback` - pins
+   `gpt-6-sol` before `gpt-6-luna` in the tuple, preserving the pre-fix
+   best-first-then-cheaper intent under the new names.
+
+`python3 -m py_compile` clean on `llm_provider.py` and the new test file.
+Full `tests/test_*.py` suite - 123 files (122 + this session's new one) -
+run twice back-to-back from a clean working tree, zero failures
+(`pass=123 fail=0` both times). New test file run twice back-to-back
+standalone. Exercised live through the real CLI in an isolated temp
+directory (`config.json` copied in, `PYTHONPATH` set to the repo):
+`submit`, `process`, and `agent-run "What is the engineering budget?"`
+all completed normally end-to-end on the mock path (no API keys
+configured here, so this confirms no import/wiring regression from the
+refactor, not the live OpenAI call itself - that part is untestable in
+this container, stated plainly rather than implied as covered).
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised an
+  eighth time (see above - not sent as its own push notification this
+  session; folded into the one notification below)**: the Routine's
+  stored prompt on claude.ai is still drifted from
+  `DAILY_ROUTINE_PROMPT.md`.
+- **Closed this session**: the confirmed-dead/dying OpenAI model IDs are
+  out of `llm_provider.py`'s fallback chain, and the two call sites that
+  had silently drifted into separate hardcoded lists now share one. No
+  hardcoded OpenAI model ID remains anywhere in this file.
+- **New standing note, not an action item**: `gpt-6-sol`/`gpt-6-luna` are
+  current as of this session's research (2026-12-29) but carry no
+  announced retirement date yet - this slice's whole reason to exist is
+  that such dates arrive with notice, not instantly, so a future session
+  re-checking slice 1 is the real safeguard, not a one-time fix.
+- **Policy question, unchanged, now affecting five files**: whether
+  `data/tasks.lock`, `data/budgets.lock`, `data/workflows.lock`,
+  `data/agent_states.lock`, and `data/performance_metrics.lock` should be
+  `.gitignore`d - still left exactly as undecided as checkpoint 128 left
+  it, not settled unilaterally this session either.
+- **Standing policy question, unchanged**: whether `AgentState` mutations
+  should be routed through a registry-held lock instead of direct field
+  writes on an already-fetched reference (checkpoint 139's open
+  architectural question; confirmed not to apply to `performance.py`'s
+  `AgentMetrics`, per checkpoint 140).
+- **Pre-existing, documented-not-fixed defect, unchanged**:
+  `performance.py`'s `self.department_metrics`/`self.system_metrics` dead
+  state, found and documented at checkpoint 140, not touched this session
+  (out of scope for today's build).
+- `performance.py`'s own standing backlog item - give every department
+  real declared expertise in `config.json` and retire the
+  `required_skills` tautology in `decide_on_task()`; `delegate_to` as an
+  agent tool; make real token cost visible to budgets - all still open,
+  unchanged, per `DAILY_ROUTINE_PROMPT.md`'s own standing backlog list.
+- All standing policy-question items from checkpoints 42-140's Next Steps
+  remain open and unchanged (token-cost rate, placeholder department
+  heads, `must_approve_over_100k`, `agent_decisions.py:57`'s
+  task-id-prefix budget-tier hack, `customer_satisfaction`,
+  `EventBus.subscribe()` zero subscribers, `WorkflowStep.input_schema`/
+  `timeout_minutes`/`retry_on_failure`/`max_retries`,
+  `AgentProfile.capabilities`, `core.py`'s `agent_registry`/
+  `skill_registry`, `rollover_forfeiture_threshold`'s hardcoded default,
+  the three workflow templates' `design_lead`/`ceo`/`tech_lead`
+  `approval_role` identity-scheme fork, `DecisionResult.decision`'s dead
+  `"reject"` branch, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, the negation-handling residual
+  limits (by design), `task_executor_v2.py`'s dead `quality_score = 0.0`
+  initializer, whether `OrganizationDecisionMaker` should be wired up or
+  retired, `strategy.py`'s `apply_reallocations()`'s own narrower
+  missing-lock note - unchanged, still open.
+- Next session's research slice should be slice 4 (durable execution) per
+  the fixed 3→5→6→1→4→2 cycle, since this session's slice-1 re-check was
+  an unscheduled follow-up on an already-flagged item, not the scheduled
+  slice-2 turn - except slice 2 (agent frameworks) was *also* done this
+  session per the rotation and came back "still no," so the next
+  scheduled slice after that is genuinely 4. Re-derive against the full
+  table before relying on this note, as every prior entry also warns.
+
+### Files Modified
+
+- `llm_provider.py` - new `LLMProvider.OPENAI_MODELS_TO_TRY` class
+  constant (`gpt-6-sol`, `gpt-6-luna`), read by both `_call_openai` and
+  `_call_openai_tools` in place of each method's own hardcoded, drifted
+  list. Removed `gpt-4o`, `gpt-4-turbo`, `gpt-3.5-turbo` (two confirmed
+  dead as of this session, the third confirmed dying in 16 days).
+- `tests/test_openai_model_deprecation.py` - new: pins the retired-model
+  exclusion, the single-shared-list coupling between the two OpenAI call
+  sites, and the capable-first/cheap-fallback ordering.
+- `RESEARCH_LOG.md` - new 2026-12-29 entry: slice-1 re-confirmation
+  (`gpt-4o`/`gpt-4.1`/`gpt-4o-mini`/`gpt-4.1-mini` Jan 14, 2027; newly
+  also `gpt-3.5-turbo` Oct 23, 2026) plus the scheduled slice-2 check
+  (agent frameworks modeling an org - still no).
+- `DAILY_PROGRESS.md` - this checkpoint.
+
+---
+
 # Daily Progress Report - December 28, 2026
 
 ## 🐛 CHECKPOINT 140: PERFORMANCEANALYTICS HAD THE SAME CROSS-PROCESS LOCK GAP CHECKPOINTS 137/138/139 CLOSED IN BUDGETMANAGER/WORKFLOWENGINE/AGENTREGISTRY - THE LAST OF THE FOUR SHARED-SINGLETON DATA FILES
