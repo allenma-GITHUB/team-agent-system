@@ -445,6 +445,15 @@ class LLMProvider:
                     messages=to_openai_messages(messages),
                     tools=to_openai_tools(tool_schemas),
                     max_tokens=2048,
+                    # gpt-6-sol and gpt-6-luna (checkpoint 141's lineup) are
+                    # reasoning models that default to reasoning_effort=
+                    # "medium". OpenAI's own model docs restrict Chat
+                    # Completions function calling on both to
+                    # reasoning_effort="none" - any other value either
+                    # drops the tool_calls or errors, per the Responses-API
+                    # migration notes. _call_openai (no tools) has no such
+                    # restriction and is left alone.
+                    reasoning_effort="none",
                 )
             except Exception as exc:  # noqa: BLE001 - try the next model, then report
                 last_error = exc

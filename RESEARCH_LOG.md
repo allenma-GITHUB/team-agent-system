@@ -18,6 +18,80 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-30 — Scoped check: gpt-6-sol/gpt-6-luna tool-calling constraints (ONE REAL GAP FOUND, FIXED) + Slice 5 re-check: observability (STILL UNCHANGED)
+
+**Scoped to today's build, before writing it**: checkpoint 141 (2026-12-29)
+swapped `llm_provider.py`'s `OPENAI_MODELS_TO_TRY` from non-reasoning
+models (`gpt-4o`, `gpt-4-turbo`) to reasoning models (`gpt-6-sol`,
+`gpt-6-luna`), shared between `_call_openai` and the tool-calling
+`_call_openai_tools`. That checkpoint verified the model IDs themselves
+are real and current (`WebSearch` against `developers.openai.com/api/docs/
+models/gpt-6-sol` and `.../gpt-6-luna` directly) but did not check whether
+either model's *tool-calling* behavior differs from the non-reasoning
+models it replaced - reasoning models are a different calling convention,
+not just a different string. Checked that specifically this session,
+since `_call_openai_tools` is exactly the code path affected.
+
+**Finding: it does, and it broke something.** `WebSearch` against OpenAI's
+own model docs for both IDs, corroborated by Vercel AI Gateway's and
+OpenRouter's parameter tables and a community bug report for the
+equivalent gpt-5.6 generation: both `gpt-6-sol` and `gpt-6-luna` default
+to `reasoning_effort="medium"`, and **Chat Completions function/tool
+calling for both is restricted to `reasoning_effort="none"`** - any other
+value either drops `tool_calls` from the response or is rejected outright
+(OpenAI's own documented fix is either the Responses API, or
+`reasoning_effort="none"` on Chat Completions). `_call_openai_tools`
+still called `chat.completions.create()` with no `reasoning_effort` at
+all, so every real tool-calling turn against the new lineup would have
+been silently broken for any deployment with a configured
+`OPENAI_API_KEY` - the exact "deprecation/model-swap degrades the system
+silently" risk this research slice exists to catch, just one call
+signature deeper than checkpoint 141 checked. Also checked, so the fix
+isn't applied blind: both `gpt-6-sol` and `gpt-6-luna` are confirmed to
+*accept* `reasoning_effort="none"` (unlike GPT-6 Astra, which rejects
+`none` outright per OpenRouter's table) - so the single hardcoded value
+is safe for the two models actually in the lineup today, not assumed
+safe for any future model that might be added.
+
+Also re-confirmed `gpt-6-sol` itself (not `gpt-6.2-sol`, which several
+lower-quality aggregator sites floated) is OpenAI's real, current default
+snapshot name, directly from `developers.openai.com/api/docs/models/
+gpt-6-sol` - one search surfaced a naming conflict between `gpt-6-sol`
+and `gpt-6.2-sol` across different secondary sources, so this didn't take
+checkpoint 141's identification on faith a second time either.
+
+**Fixed this session** - see `DAILY_PROGRESS.md` checkpoint 142.
+
+**Slice 5 re-check (observability), scheduled next after slice 3's
+2026-12-29 agent-frameworks check in the `3→5→6→1→4→2` cycle — note for
+whoever reads 2026-12-29's entry next: it is headed "Slice 2" but its
+actual content is the slice-3 topic (agent frameworks); that looks like a
+mislabel, not a real slice-2 (MCP spec) check, and this entry's "next
+slice" derivation follows the *content* (slice 3 done) rather than the
+label. Flagging the mislabel here instead of silently re-deriving and
+saying nothing, since a second silent mis-derivation is exactly how a
+rotation pointer gets permanently lost — re-verify independently before
+trusting this note too.**
+
+`WebSearch` for OTel GenAI semantic-convention stabilization and Langfuse
+changes since 2026-12-25's ("BOTH UNCHANGED") and 2026-12-18's (structural
+repo-move) checks. **Nothing new found.** Every source returned is dated
+through September 2026 at the latest; none reports a stability-label
+change from Development, and none mentions a Langfuse update newer than
+2026-12-25's check. The `semantic-conventions-genai` repo split
+(semconv v1.42.0, 2026-06-12) already recorded at 2026-12-18 is still the
+most recent structural fact available. **Verdict unchanged**: still
+Development status, still a watch item for this project's own `_emit()`
+event-naming vocabulary, not an action item — this project has no
+OpenTelemetry instrumentation and the zero-dependency constraint keeps
+adopting the SDK itself out of scope regardless.
+
+**No dependency change.**
+
+Sources: [GPT-6 Sol model docs](https://developers.openai.com/api/docs/models/gpt-6-sol.md), [GPT-6 Luna model docs](https://developers.openai.com/api/docs/models/gpt-6-luna.md), [OpenRouter: OpenAI GPT-6 Sol](https://openrouter.ai/openai/gpt-6-sol/llms.txt), [Vercel AI Gateway: gpt-6-luna](https://vercel.com/ai-gateway/models/gpt-6-luna), [OpenRouter GPT-6 migration cookbook](https://openrouter.ai/docs/cookbook/evaluate-and-optimize/model-migrations/gpt-6), [OpenAI community: gpt-5.6 Chat Completion reasoning effort bug](https://community.openai.com/t/gpt-5-6-chat-completion-reasoning-effort-bug-behavior-change/1386454.md), [OTel GenAI semantic conventions status (dev.to)](https://dev.to/azena-ai/opentelemetrys-genai-semantic-conventions-are-not-stable-yet-heres-what-actually-shipped-in-2026-3mke), [semantic-conventions-genai repo](https://github.com/open-telemetry/semantic-conventions-genai)
+
+---
+
 ## 2026-12-29 — Slice 1 re-confirmation (unscheduled, fed today's build) + Slice 2: agent frameworks modeling an org (STILL NO)
 
 **Unscheduled slice-1 re-check, done because checkpoint 140's Next Steps flagged it as "still open, still real priority for a near-term session"**: checkpoint 139 (2026-12-27) found `gpt-4-turbo`'s OpenAI shutdown (Oct 23, 2026, already past) but left a secondary, unconfirmed report of a Jan 14, 2027 retirement for `gpt-4o`/`gpt-4o-mini`/`gpt-4.1`/`gpt-4.1-mini` as "not yet confirmed on OpenAI's own deprecations page." Confirmed this session via `WebSearch` against `developers.openai.com/api/docs/deprecations` directly (the page itself was unreachable with `WebFetch` - `developers.openai.com` is outside this session's allowed network hosts - so this relies on the search snippet's direct quotes from that page plus four independent secondary sources that all agree: dev.to (two independent posts), chatfin.ai, codersera.com, digitalapplied.com):

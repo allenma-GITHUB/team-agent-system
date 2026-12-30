@@ -1,3 +1,190 @@
+# Daily Progress Report - December 30, 2026
+
+## 🐛 CHECKPOINT 142: CHECKPOINT 141'S OWN MODEL SWAP BROKE TOOL CALLING - `_CALL_OPENAI_TOOLS` NEVER SET `REASONING_EFFORT`, AND GPT-6-SOL/GPT-6-LUNA REQUIRE `"NONE"` FOR CHAT COMPLETIONS FUNCTION CALLING
+
+### The scheduled Routine's stored prompt is still drifted - flagged a ninth time
+
+Checkpoints 134-141 already flagged this; this session's fired prompt was,
+again, the generic, non-project-specific template (`ROADMAP.md`, "Phase 1
+(Agent Specialization)" language, an emoji-and-template
+`DAILY_PROGRESS.md` format) rather than `DAILY_ROUTINE_PROMPT.md`. Per
+that file's own resolution rule, this session again followed
+`DAILY_ROUTINE_PROMPT.md`/`CLAUDE.md`'s real methodology instead,
+continuing checkpoint numbering from 141 rather than restarting at a
+"Phase 1" framing that does not match this codebase's actual state. Eight
+prior checkpoints and several prior push notifications have not produced
+a re-paste of the Routine's stored prompt into the claude.ai Routine
+settings. Raised again this session via the one push notification below,
+rather than as its own separate ping.
+
+### The defect, with evidence - not assumed, checked
+
+Checkpoint 141 (2026-12-29) replaced `llm_provider.py`'s dead/dying
+OpenAI model lineup (`gpt-4o`, `gpt-4-turbo`, `gpt-3.5-turbo`) with
+`gpt-6-sol`/`gpt-6-luna`, shared via the new `OPENAI_MODELS_TO_TRY`
+between `_call_openai` (plain generation) and `_call_openai_tools`
+(tool-calling turns). That checkpoint verified the model IDs were real
+and current, but reasoning models are not a drop-in replacement for
+non-reasoning ones at the *tool-calling* call site specifically - they
+carry their own calling convention, and that convention was never
+checked against `_call_openai_tools`'s actual request shape.
+
+Checked it this session (see `RESEARCH_LOG.md`'s 2026-12-30 entry for the
+full sourcing): OpenAI's own model docs for both `gpt-6-sol` and
+`gpt-6-luna` default to `reasoning_effort="medium"`, and **restrict Chat
+Completions function/tool calling to `reasoning_effort="none"`** - any
+other value drops `tool_calls` from the response or is rejected outright,
+per OpenAI's docs, Vercel AI Gateway's and OpenRouter's parameter tables,
+and a community bug report for the equivalent gpt-5.6 generation of the
+same model family. `_call_openai_tools`'s `chat.completions.create()`
+call passed `model`, `messages`, `tools`, and `max_tokens` - no
+`reasoning_effort` at all, which defaults to `"medium"`.
+
+**Net effect**: every real OpenAI tool-calling turn (the agent loop in
+`tools.py`/`agent_loop.py`, exposed as `main_v2.py agent-run`) against
+checkpoint 141's new lineup would have silently lost or failed its tool
+calls, for any deployment with a configured `OPENAI_API_KEY` - the same
+"a provider change degrades the system silently" class of risk checkpoint
+141 itself fixed for *plain* generation, left open one call site over.
+Not a live defect in this container specifically (no `OPENAI_API_KEY` is
+configured here; `python3 -c "import openai"` still raises
+`ModuleNotFoundError`, so `_call_openai_tools` can never execute in this
+environment - same standing constraint prior checkpoints have documented),
+but real for the first deployment that configures one and asks the agent
+a question requiring a tool.
+
+### 🔧 Fix - one parameter, at the one call site that needs it
+
+- `_call_openai_tools`'s `chat.completions.create()` now passes
+  `reasoning_effort="none"`, with a comment at the call site naming why
+  (the restriction, which two models it's confirmed safe for, and that
+  `_call_openai` has no such restriction and was deliberately left alone).
+- `_call_openai` (no `tools=` argument, no function-calling restriction)
+  is untouched - the fix is scoped to the one call site the constraint
+  actually applies to, not copied across both for symmetry.
+- Also checked, not assumed: both `gpt-6-sol` and `gpt-6-luna` - the only
+  two models in `OPENAI_MODELS_TO_TRY` today - are confirmed to *accept*
+  `reasoning_effort="none"` (per OpenRouter's table, unlike GPT-6 Astra,
+  which rejects `"none"` outright). A single hardcoded value for the
+  whole fallback loop is safe for today's lineup; `tests/
+  test_openai_tool_calling_reasoning_effort.py`'s test 3 pins that
+  equivalence so a future model added to the list without re-checking
+  this constraint fails loudly instead of silently inheriting a value
+  that may not apply to it.
+
+### Behavior change: yes, named explicitly
+
+Any real deployment with a configured `OPENAI_API_KEY` whose agent loop
+reaches a tool-calling turn now sends `reasoning_effort="none"` on every
+OpenAI Chat Completions request that includes `tools=`. Plain (no-tool)
+generation via `_call_openai` is unaffected. As with checkpoint 141, this
+container has no OpenAI key or package installed, so the mock path
+remains the only one exercisable live here.
+
+### 🧪 Validation
+
+New file `tests/test_openai_tool_calling_reasoning_effort.py` (source
+inspection, not a live call - same constraint as
+`test_openai_model_deprecation.py` and `test_tool_message_translation.py`):
+1. `test_tool_calling_pins_reasoning_effort_none` - `inspect.getsource` on
+   `_call_openai_tools`, asserts it both references `reasoning_effort` and
+   sets it to `"none"`.
+2. `test_no_tools_call_site_is_untouched` - asserts `_call_openai`'s
+   source does *not* mention `reasoning_effort`, pinning that the fix
+   stayed scoped to the call site with the actual constraint.
+3. `test_both_reasoning_models_in_the_lineup_accept_none` - asserts
+   `OPENAI_MODELS_TO_TRY`'s current two IDs are exactly the two confirmed
+   to accept `"none"`; written to fail loudly if a future session adds a
+   model to the lineup without re-verifying this constraint for it.
+
+`python3 -m py_compile` clean on `llm_provider.py` and the new test file.
+Full `tests/test_*.py` suite - 124 files (123 + this session's new one) -
+run twice back-to-back from a clean working tree, zero failures both
+times (confirmed via each run's exit code and per-file pass output; the
+second run completed in the background after exceeding a 120s foreground
+timeout, with its own log checked for zero `FAIL:` lines before treating
+it as green). New test file run twice back-to-back standalone, same
+result. Exercised live through the real CLI in an isolated temp directory
+(`config.json` copied in, `data/` created, no `PYTHONPATH` override
+needed since the CLI was invoked by absolute path): `submit`, `process`,
+and `agent-run "Can engineering afford a 20-hour task?"` all completed
+normally end-to-end on the mock path, the latter actually exercising the
+tool-calling loop's wiring (one `get_department_budget` call, two
+iterations) - confirms no import/wiring regression, not the live OpenAI
+call itself, which is untestable in this container and stated plainly
+rather than implied as covered.
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised a ninth
+  time (see above - folded into this session's one push notification
+  rather than sent separately)**: the Routine's stored prompt on claude.ai
+  is still drifted from `DAILY_ROUTINE_PROMPT.md`.
+- **Closed this session**: `_call_openai_tools` now sets the
+  `reasoning_effort` Chat Completions tool-calling requires for both
+  models in the current OpenAI lineup.
+- **New standing note, not an action item**: if a future session adds a
+  third OpenAI model to `OPENAI_MODELS_TO_TRY` (e.g. when `gpt-6-sol`/
+  `gpt-6-luna` themselves eventually get a retirement date - see
+  checkpoint 141's standing note), re-check whether that model accepts
+  `reasoning_effort="none"` for tool calling before assuming it does;
+  GPT-6 Astra is a documented counter-example that rejects `"none"`
+  outright. `test_both_reasoning_models_in_the_lineup_accept_none` is
+  written to fail and force that check rather than pass silently.
+- **Possible research-log process gap, flagged rather than silently
+  corrected**: the 2026-12-29 `RESEARCH_LOG.md` entry is headed "Slice 2"
+  but its content is the slice-3 topic (agent frameworks modeling an
+  org); this session's rotation derivation treated slice 3 as the one
+  actually completed and moved on to slice 5 (observability) accordingly.
+  If that read is wrong, the rotation pointer is now off by one - worth a
+  deliberate re-derivation of the full six-slice date table next session
+  rather than trusting either that entry's label or this session's
+  correction.
+- All standing policy-question and backlog items from checkpoints 42-141's
+  Next Steps remain open and unchanged (Routine-prompt drift aside, see
+  checkpoint 141's own Next Steps for the full list - token-cost rate,
+  placeholder department heads, `must_approve_over_100k`,
+  `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, the `.lock` file `.gitignore`
+  question now affecting five files, `rollover_forfeiture_threshold`'s
+  hardcoded default, the three workflow templates'
+  `design_lead`/`ceo`/`tech_lead` `approval_role` identity-scheme fork,
+  `DecisionResult.decision`'s dead `"reject"` branch, `departments.py`'s
+  `get_staff_count()`/`get_staff_range()` band-mismatch note, the
+  negation-handling residual limits (by design),
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer, whether
+  `OrganizationDecisionMaker` should be wired up or retired,
+  `strategy.py`'s `apply_reallocations()`'s own narrower missing-lock
+  note, `performance.py`'s dead `department_metrics`/`system_metrics`
+  state and its `required_skills`/declared-expertise tautology backlog
+  item, `delegate_to` as an agent tool, real token cost visibility to
+  budgets - unchanged, still open).
+- Next session's research slice should be slice 6 (security advisories)
+  per the `3→5→6→1→4→2` cycle, following this session's slice 5
+  (observability) check - re-derive against the full table before relying
+  on this note, as every prior entry also warns.
+
+### Files Modified
+
+- `llm_provider.py` - `_call_openai_tools`'s `chat.completions.create()`
+  call now passes `reasoning_effort="none"`, with a comment explaining
+  the Chat-Completions tool-calling restriction for `gpt-6-sol`/
+  `gpt-6-luna` and why `_call_openai` is deliberately left unchanged.
+- `tests/test_openai_tool_calling_reasoning_effort.py` - new: pins the
+  `reasoning_effort="none"` fix at the tool-calling call site, pins that
+  the no-tools call site was left alone, and pins that every model
+  currently in the shared lineup is confirmed safe for that one
+  hardcoded value.
+- `RESEARCH_LOG.md` - new 2026-12-30 entry: the `reasoning_effort` gap
+  found and fixed (scoped check feeding this build) plus the scheduled
+  slice-5 observability re-check (nothing new since 2026-12-25/12-18).
+- `DAILY_PROGRESS.md` - this checkpoint.
+
+---
+
 # Daily Progress Report - December 29, 2026
 
 ## 🐛 CHECKPOINT 141: `_CALL_OPENAI`'S FALLBACK CHAIN HAD TWO DEAD MODELS OUT OF THREE AND THE THIRD HAD 16 DAYS LEFT - CHECKPOINT 139'S FLAGGED RISK, NOW CONFIRMED AND FIXED
