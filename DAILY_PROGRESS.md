@@ -1,3 +1,203 @@
+# Daily Progress Report - December 31, 2026
+
+## 🐛 CHECKPOINT 143: `STRATEGY.PY`'S `APPLY_REALLOCATIONS()` BYPASSED THE CROSS-PROCESS LOCK CHECKPOINTS 137-140 ADDED TO ITS OWN `BUDGETMANAGER` - FLAGGED AND DISMISSED SEVEN TIMES AS "NOT DEMONSTRABLE"
+
+### The scheduled Routine's stored prompt is still drifted - flagged a tenth time
+
+Checkpoints 134-142 already flagged this; this session's fired prompt was
+again the generic, non-project-specific template (`ROADMAP.md`, "Phase 1
+(Agent Specialization)" language, an emoji-and-template `DAILY_PROGRESS.md`
+format) rather than `DAILY_ROUTINE_PROMPT.md`. Per that file's own
+resolution rule, this session again followed `DAILY_ROUTINE_PROMPT.md`/
+`CLAUDE.md`'s real methodology instead, continuing checkpoint numbering
+from 142 rather than restarting at a "Phase 1" framing that does not match
+this codebase's actual state. Nine prior checkpoints and several prior
+push notifications have not produced a re-paste of the Routine's stored
+prompt into the claude.ai Routine settings. Also found this session,
+worth separating from the drift itself: this container's local `main`
+branch ref and cached `origin/main` were both stale by two commits
+(pointing at checkpoint 140, while the real remote tip - confirmed via
+`git ls-remote` - was already at checkpoint 142, this session's actual
+starting point via a detached HEAD). A plain `git fetch` resolved it; not
+data loss, just a stale ref this session had to notice and fix before
+trusting `git log main`.
+
+### The defect, with evidence - not assumed, checked
+
+Checkpoints 137-140 gave `BudgetManager`/`WorkflowEngine`/`AgentRegistry`/
+`PerformanceAnalytics` a cross-process `fcntl` lock (each class's own
+`_locked()`) so no two separate OS **processes** - not just threads inside
+one process, already fixed at checkpoints 100-113 - can have their `save()`
+calls tear or silently overwrite each other's committed data. Checkpoint
+135 first named the one sibling that never got this treatment:
+`strategy.py`'s `StrategicPlanner.apply_reallocations()`, which reaches
+into that same `BudgetManager` - reading `DepartmentBudget` objects via
+`get_budget()`, mutating `.allocated` directly, then calling
+`self.budgets.save()` - all outside any `_locked()` critical section.
+Checkpoints 135-142 each repeated the same dismissal: "its only production
+caller is a single-threaded CLI command with no concurrent caller in the
+same process, so there is no live repro to demonstrate" - and moved on
+without checking it again, seven checkpoints running.
+
+That dismissal answers the wrong question. It is true that nothing calls
+`apply_reallocations()` from a second **thread** in the same process. But
+the actual gap checkpoints 137-140 closed is cross-**process**, and
+reaching it needs no second thread at all - only a second, independent
+process, exactly `README.md`'s own documented `serve` scenario
+(`web_server.py`, one long-lived process, reading and writing the same
+`data/budgets.json` a separately invoked `main_v2.py` CLI command does).
+No prior checkpoint actually tried that scenario against this specific
+method; each one re-asserted the "no live caller" framing and moved on.
+
+**Confirmed live this session, not assumed** (two real `python3`
+subprocesses, no shared thread - see
+`tests/test_strategy_cross_process_lock.py` for the harness):
+process A constructs a `BudgetManager`/`StrategicPlanner`, warms its
+in-memory cache via `get_budget()` the way an earlier
+`propose_reallocations()` call would have, then (after a short delay,
+simulating the real gap between proposing and a human - or a periodic
+job - applying) calls `apply_reallocations()` with a `$500` transfer.
+Concurrently, process B - a plain, correctly-`_locked()`
+`request_expense()` caller - commits 20 real `$10` expenses (`$200`
+total) to the same recipient department and exits cleanly:
+
+```
+Reallocator: 'applied', expense process accepted 20/20
+On disk (pre-fix): recipient.allocated=$1,500.00 recipient.spent=$0.00 expense_log=0
+  (expected: spent=$200.00, expense_log=20)
+```
+
+Zero crash, zero exception, exactly the "clean run, quietly wrong total"
+shape checkpoint 137 first proved for `request_expense()` vs.
+`request_expense()`: process A's own unguarded `save()` ran last and
+silently discarded all 20 of process B's already-committed expenses,
+because process A's in-memory snapshot never saw them and `save()`
+unconditionally overwrites the whole file with whatever this process is
+holding. The reallocation's own `$500` transfer *did* survive (it was
+in process A's in-memory copy), which is exactly what makes this bug
+dangerous rather than merely broken - the operation that ran looks
+completely successful on its own, while silently erasing a real $200 of
+someone else's committed spend with no error raised anywhere a caller or
+log would see.
+
+### 🔧 Fix - the same treatment the four sibling files already got
+
+- `apply_reallocations()` now wraps its whole read-modify-write in
+  `self.budgets._locked()` (`reload=True`, the default - the same
+  treatment `BudgetManager`'s own six money-mutating methods get), so its
+  `save()` can never run outside the cross-process lock, and so it starts
+  from the latest committed state on disk rather than a snapshot this
+  process cached earlier. No change to `propose_reallocations()` (already
+  reads through `get_budget()`, already accepted as a pure-read path with
+  the same "two processes' pure reads can still disagree" limitation
+  `budgets.py`'s own `_locked()` docstring already documents for every
+  other read-only method) or to `rebalance()` (a thin propose-then-apply
+  wrapper; the fix propagates through unchanged).
+- Full docstring at the call site explains the gap, why the "no live
+  caller" dismissal was answering the wrong question, and names the exact
+  repro - so a future session doesn't have to re-derive why this one
+  looks different from the read-only methods nearby.
+
+### Behavior change: yes, named explicitly
+
+`apply_reallocations()` (and therefore `rebalance()`, and the CLI's
+`strategy --apply`) now blocks for the duration of the cross-process
+file lock while it runs, exactly as every other `BudgetManager` mutator
+already does. A caller running alongside a concurrent writer gets correct,
+non-lossy results instead of a race; a caller with no concurrent writer
+(the common case today) sees no observable difference at all - confirmed
+by `test_apply_reallocations_still_works_with_no_concurrent_writer`,
+below, and by the live CLI exercise.
+
+### 🧪 Validation
+
+New file `tests/test_strategy_cross_process_lock.py`, two tests:
+1. `test_concurrent_expense_process_survives_apply_reallocations` - the
+   exact live repro above, as an assertion: after the fix, all 20 of the
+   concurrent process's expenses (`$200`, 20 `expense_log` entries) are on
+   disk, and the reallocation itself still landed (`+$500`/`-$500`).
+2. `test_apply_reallocations_still_works_with_no_concurrent_writer` -
+   regression guard: the lock must not change ordinary, uncontended
+   behavior. A solo `apply_reallocations()` call still moves exactly the
+   proposed amount, visible both in the live manager and a fresh reload.
+
+`python3 -m py_compile` clean on `strategy.py` and the new test file. New
+test file run twice back-to-back standalone, identical pass both times.
+Full `tests/test_*.py` suite - 125 files (124 + this session's new one) -
+run twice back-to-back from a clean working tree in the background (each
+run exceeded the 120s foreground timeout; checked via its log's exit and
+zero `FAIL:` lines before treating it as green), zero failures both times.
+Exercised live through the real CLI in an isolated temp directory
+(`config.json` copied in, no `PYTHONPATH` override needed): seeded
+`data/budgets.json` directly with an engineering department at 94%
+utilization and a research department at 2%, then ran `main_v2.py
+strategy` (dry run - proposed `research -> engineering: $5,294.12`,
+matching the greedy-donor math) and `main_v2.py strategy --apply` (applied
+cleanly; resulting `data/budgets.json` showed `engineering.allocated`
+`50000 -> 55294.12` and `research.allocated` `20000 -> 14705.88`, both
+exact). Confirms the fix's locking change doesn't break the production CLI
+path end-to-end, not just the isolated unit test.
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised a tenth
+  time (see above - folded into this session's one push notification
+  rather than sent separately)**: the Routine's stored prompt on claude.ai
+  is still drifted from `DAILY_ROUTINE_PROMPT.md`.
+- **Closed this session**: `strategy.py`'s `apply_reallocations()` is now
+  the fifth and last file in this codebase's shared-singleton-data-file
+  family (`budgets.py`/`workflows.py`/`agent_state.py`/`performance.py`/
+  `strategy.py`) to get cross-process lock protection. As far as this
+  session found, no other mutator anywhere in the codebase reaches a
+  `BudgetManager`/`WorkflowEngine`/`AgentRegistry`/`PerformanceAnalytics`
+  `save()` from outside that class's own `_locked()` - this was the one
+  remaining external caller found to do so.
+- Research: slice 6 (security advisories) checked - nothing actionable;
+  full entry in `RESEARCH_LOG.md`. Next in rotation: slice 1
+  (model/provider landscape).
+- All standing policy-question and backlog items from checkpoints 42-142's
+  Next Steps remain open and unchanged (Routine-prompt drift and the
+  `strategy.py` lock gap aside, both closed/addressed above - see
+  checkpoint 142's own Next Steps for the full list: token-cost rate,
+  placeholder department heads, `must_approve_over_100k`,
+  `agent_decisions.py:57`'s task-id-prefix budget-tier hack,
+  `customer_satisfaction`, `EventBus.subscribe()` zero subscribers,
+  `WorkflowStep.input_schema`/`timeout_minutes`/`retry_on_failure`/
+  `max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, the `.lock` file `.gitignore`
+  question (now affecting five files, this session's new one included -
+  `data/test_xproc_strategy_budgets.json.lock`/
+  `data/test_xproc_strategy_solo.json.lock` follow the same
+  gitignored-`data/test_*`-pattern as the other four lock files, so no new
+  policy question, just a wider instance of the existing one),
+  `rollover_forfeiture_threshold`'s hardcoded default, the three workflow
+  templates' `design_lead`/`ceo`/`tech_lead` `approval_role`
+  identity-scheme fork, `DecisionResult.decision`'s dead `"reject"` branch,
+  `departments.py`'s `get_staff_count()`/`get_staff_range()` band-mismatch
+  note, the negation-handling residual limits (by design),
+  `task_executor_v2.py`'s dead `quality_score = 0.0` initializer, whether
+  `OrganizationDecisionMaker` should be wired up or retired,
+  `performance.py`'s dead `department_metrics`/`system_metrics` state,
+  `delegate_to` as an agent tool, real token cost visibility to budgets -
+  unchanged, still open).
+
+### Files Modified
+
+- `strategy.py` - `apply_reallocations()` now wraps its read-modify-write
+  in `self.budgets._locked()`, closing the cross-process lock gap
+  checkpoints 135-142 repeatedly flagged and dismissed; full writeup in
+  the method's own docstring.
+- `tests/test_strategy_cross_process_lock.py` - new: proves the
+  concurrent-process data loss live, pins the fix, and pins that ordinary
+  uncontended behavior is unchanged.
+- `RESEARCH_LOG.md` - new 2026-12-31 entry: slice 6 (security advisories)
+  - nothing actionable, two patterns checked and documented (this
+  project's own `fcntl.flock` usage vs. `filelock`'s recent CVEs; stdlib
+  `json` vs. `orjson`'s recent CVE).
+- `DAILY_PROGRESS.md` - this checkpoint.
+
+---
+
 # Daily Progress Report - December 30, 2026
 
 ## 🐛 CHECKPOINT 142: CHECKPOINT 141'S OWN MODEL SWAP BROKE TOOL CALLING - `_CALL_OPENAI_TOOLS` NEVER SET `REASONING_EFFORT`, AND GPT-6-SOL/GPT-6-LUNA REQUIRE `"NONE"` FOR CHAT COMPLETIONS FUNCTION CALLING

@@ -18,6 +18,70 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2026-12-31 — Slice 6: security advisories (NOTHING ACTIONABLE, ONE PATTERN CHECKED AND DOCUMENTED)
+
+Per checkpoint 142's rotation note (`3→5→6→1→4→2`, slice 5/observability
+done 2026-12-30), this session's slice is 6: security advisories touching
+anything this project runs, or any pattern it uses.
+
+**`fcntl.flock`-based locking (this project's own pattern, checkpoints
+100-142).** `WebSearch` for recent advisories against file-locking in
+Python turned up CVE-2025-68146, CVE-2026-22701, and PYSEC-2026-1374/1375
+- all against **`filelock`**, a third-party PyPI package, not against
+stdlib `fcntl` itself: TOCTOU/symlink races in how `filelock` creates or
+opens its lock files (`SoftFileLock`, and `UnixFileLock` when an attacker
+can plant a file at the lock path first). This project depends on neither
+`filelock` nor any PyPI package (zero-dependency, by design) - it calls
+`fcntl.flock()` directly on a `Path(...).with_suffix(".lock")` it opens
+itself in `budgets.py`/`workflows.py`/`agent_state.py`/`performance.py`'s
+`_locked()`. **Checked rather than assumed clear**: PYSEC-2026-1375's own
+advisory text names the exact mechanism - `fcntl.flock()` only serializes
+concurrent *holders* of an already-open file descriptor; it does nothing
+about a symlink planted at the lock path *before* `open()` resolves it.
+This project's `_locked()` implementations have that identical shape
+(`open(self.lock_file, "a+")` then `flock()`), so the same race exists in
+principle. **Verdict: not actionable here.** This project's threat model
+has no privilege or trust boundary for it to cross - `data/*.lock` lives
+in this project's own `data/` directory, written and read by the one
+local OS user running the CLI/dashboard, not shared with an untrusted
+party who could plant a symlink there first. The advisory's real target
+(`filelock`) is library code meant to be safe for arbitrary callers,
+including ones running as a different, less-trusted user than whoever
+owns the lock directory; this project has no such caller. Documented here
+so a future session doesn't need to re-derive this when `filelock`'s next
+CVE shows up in the same search - the question was already asked and
+answered, not skipped.
+
+**stdlib `json` vs. `orjson` (third-party, not used here).** A widely
+reported December 2026 disclosure (Trail of Bits/OpenAI) found unpatched
+flaws in `orjson` - a hash-collision key-substitution bug
+(CVE-2026-111182) and two serialization bugs affecting deeply nested
+arrays and NumPy float64 arrays. Not applicable: this project uses only
+stdlib `json`, never `orjson`, consistent with the zero-dependency rule.
+Mentioned here only because the researchers' own remediation advice was
+"migrate to Python's standard `json` module" - confirmation this
+project's existing choice is the one being recommended as the safer
+fallback, not a reason to change anything.
+
+**CPython security releases (3.14.11 / 3.15.3, reported around
+2026-12-08).** General CPython security fixes (unrelated to `json` or
+`subprocess` specifically - one named fix strips `sys.path[0]` from
+`tar`/`gzip`/`zipfile` CLI tools, none of which this project uses). This
+container runs Python 3.13.18. No project file pins an interpreter version
+(no `pyproject.toml`/`requirements.txt` - zero-dependency, nothing to
+pin), so keeping the interpreter patched is an environment/ops decision
+outside this repo's code, not something a session here can action.
+
+**Verdict: nothing to change in this codebase.** Both halves of this
+check (the locking pattern we actually use, and the JSON library we
+actually use) came back either genuinely inapplicable or already doing
+the recommended thing. Next in rotation: slice 1 (model/provider
+landscape, last fully checked 2026-12-29/12-30 for the OpenAI lineup
+specifically - still the highest-value recurring check given how
+directly a silent provider break hits this system).
+
+---
+
 ## 2026-12-30 — Scoped check: gpt-6-sol/gpt-6-luna tool-calling constraints (ONE REAL GAP FOUND, FIXED) + Slice 5 re-check: observability (STILL UNCHANGED)
 
 **Scoped to today's build, before writing it**: checkpoint 141 (2026-12-29)

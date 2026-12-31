@@ -104,15 +104,57 @@ class StrategicPlanner:
     def apply_reallocations(self, proposals: List[ReallocationProposal]) -> None:
         """Execute a set of proposals: move `allocated` between departments
         and persist. Does not re-validate against current thresholds - call
-        propose_reallocations() again first if state may have changed."""
-        for proposal in proposals:
-            from_budget = self.budgets.get_budget(proposal.from_department)
-            to_budget = self.budgets.get_budget(proposal.to_department)
-            if not from_budget or not to_budget:
-                continue
-            from_budget.allocated -= proposal.amount
-            to_budget.allocated += proposal.amount
-        self.budgets.save()
+        propose_reallocations() again first if state may have changed.
+
+        Checkpoints 137-140 gave BudgetManager/WorkflowEngine/AgentRegistry/
+        PerformanceAnalytics a cross-process fcntl lock (BudgetManager's
+        `_locked()`) so no two OS processes' save() calls can tear or
+        overwrite each other. This method already reaches into that same
+        BudgetManager - mutating DepartmentBudget.allocated directly and
+        calling self.budgets.save() - but, until this fix, did neither
+        inside a `_locked()` critical section, so it got none of that
+        protection even though every other path that can reach save() does.
+
+        Checkpoints 135-142 flagged and deferred this exact gap repeatedly
+        as "not independently demonstrable", on the reasoning that this
+        method's only production caller is a single-threaded CLI command
+        with no concurrent caller in the SAME process. That reasoning
+        conflated cross-thread concurrency (what checkpoints 100-113 had
+        already fixed everywhere, including here) with the cross-process
+        concurrency checkpoints 137-140 actually target - and never
+        rechecked this method against that class of bug specifically, even
+        after fixing the identical shape in four sibling files. Confirmed
+        live this session with two real python3 subprocesses - no shared
+        thread, exactly the gap class above - see
+        tests/test_strategy_cross_process_lock.py: while this method held
+        a `DepartmentBudget` reference it had cached from an earlier
+        get_budget() call, a second, independent process committed 20 real
+        $10 expenses ($200 total) to the same department via
+        request_expense() (itself correctly `_locked()`) and exited
+        cleanly. This method's own unguarded save() then ran last and
+        silently discarded all 20 of them - zero crash, zero error, the
+        exact "clean run, quietly wrong total on disk" shape checkpoint 137
+        first proved for plain request_expense() vs. request_expense().
+        Reachable with nothing more exotic than README.md's own documented
+        `serve` (web_server.py, one long-lived process) running alongside a
+        separate `main_v2.py strategy --apply`/`rebalance()` invocation.
+
+        Fixed by wrapping the whole read-modify-write in
+        self.budgets._locked() (reload=True, the default - the same
+        treatment BudgetManager's own six money-mutating methods get), so
+        this method's save() can never run outside the cross-process lock,
+        and so it starts from the latest committed state on disk rather
+        than whatever this process happened to cache earlier.
+        """
+        with self.budgets._locked():
+            for proposal in proposals:
+                from_budget = self.budgets.get_budget(proposal.from_department)
+                to_budget = self.budgets.get_budget(proposal.to_department)
+                if not from_budget or not to_budget:
+                    continue
+                from_budget.allocated -= proposal.amount
+                to_budget.allocated += proposal.amount
+            self.budgets.save()
 
     def rebalance(self, low_threshold: float = 0.3, high_threshold: float = 0.85) -> List[ReallocationProposal]:
         """Propose and immediately apply. Convenience for a caller that
