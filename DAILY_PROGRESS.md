@@ -1,3 +1,231 @@
+# Daily Progress Report - January 1, 2027
+
+## 🐛 CHECKPOINT 144: `GENERATE_REPORT()`'S "CAPACITY UTILIZATION BY DEPARTMENT" AND "CAPACITY RECOMMENDATIONS" WERE NESTED INSIDE THE BUDGET-ONLY `TOTAL_ALLOCATED > 0` GATE - A REAL OVER-CAPACITY DEPARTMENT WITH NO BUDGET ANYWHERE SHOWED NOTHING ON THE CLI
+
+### The scheduled Routine's stored prompt is still drifted - flagged an eleventh time
+
+Checkpoints 134-143 already flagged this; this session's fired prompt was
+again the generic, non-project-specific template (`ROADMAP.md`, "Phase 1
+(Agent Specialization)" language, an emoji-and-template `DAILY_PROGRESS.md`
+format with `## Completed`/`## Metrics`/`## Next Steps` sections) rather
+than `DAILY_ROUTINE_PROMPT.md`. Per that file's own resolution rule, this
+session again followed `DAILY_ROUTINE_PROMPT.md`/`CLAUDE.md`'s real
+methodology instead, continuing checkpoint numbering from 143 rather than
+restarting at a "Phase 1" framing that does not match this codebase's
+actual state (five real modules - `agent_state.py`, `budgets.py`,
+`departments.py`, `performance.py`, `strategy.py` - already carry
+cross-process locking, budget/capacity gating, a real tool-calling agent
+loop with delegation, and 144 checkpoints of hardening; nothing here is
+"Phase 1"). Ten prior checkpoints and several prior push notifications
+have not produced a re-paste of the Routine's stored prompt into the
+claude.ai Routine settings. Raised again via this session's one push
+notification rather than as its own separate ping.
+
+### Research this session (time-boxed, before building - full entry in `RESEARCH_LOG.md`)
+
+Per checkpoint 143's stated rotation (`3→5→6→1→4→2`), today's slice was 1:
+model/provider landscape. All three real-provider model IDs
+`llm_provider.py` hardcodes (`claude-sonnet-5`/`claude-opus-5`,
+`gpt-6-sol`/`gpt-6-luna`, `nvidia/nemotron-3-ultra-550b-a55b`) confirmed
+current as of today via `WebFetch`/`WebSearch` against Anthropic's and
+OpenAI's own deprecation pages - no retirement inside the next several
+months for any of them. One non-actionable observation: several recent
+NVIDIA developer-forum threads report the hosted Nemotron 3 Ultra
+endpoint returning HTTP 400 `"DEGRADED function cannot be invoked"` -
+checked against this repo's own `_call_nvidia()` (not just the forum
+reports) and confirmed its existing bare `try/except` already catches
+and degrades to mock on exactly this kind of failure, the same as every
+other real-provider method in the file. Nothing to change in code;
+full sourcing and dates in `RESEARCH_LOG.md`'s 2027-01-01 entry. Per the
+routine's own rule ("if research turns up nothing actionable, audit and
+build anyway"), today's build came from priority 3: a demonstrated
+defect in a module not audited recently.
+
+### The defect, with evidence - not assumed, checked
+
+`performance.py`'s `PerformanceAnalytics.generate_report()` builds its
+"Resource Overview" section - org-wide budget totals, over-budget
+departments, per-department budget utilization, per-category spend - all
+gated behind `if budget_summary["total_allocated"] > 0:`, added so a
+fresh system with nothing allocated doesn't print an all-zero panel (see
+this file's own history). "Capacity Utilization By Department" and
+"Capacity Recommendations" were nested inside that *same* `if` block,
+even though both read only from `CapacityManager` (real registered
+agents, real `current_workload`) and nothing at all from any
+`DepartmentBudget` - `get_resource_summary()`'s own
+`capacity_recommendations`/`capacity_utilization` keys never touch the
+`budget` key next to them.
+
+**Confirmed live this session, not assumed** (isolated `AgentRegistry`/
+`BudgetManager`/`CapacityManager`, no shared state): one agent registered
+to `"repro_dept"` at 4/4 `max_concurrent_tasks` (100% utilization, a real
+completed task on record) with **zero budget allocated for any
+department anywhere in the org** -
+`capacity.recommend_actions()` correctly returned a real
+`{"type": "hiring_needed", "department": "repro_dept", ...}` entry, and
+`get_resource_summary()["capacity_recommendations"]` carried it - but
+`generate_report()`'s text output contained neither "Capacity Utilization
+By Department" nor "Capacity Recommendations" anywhere, because
+`budget_summary["total_allocated"] == 0` skipped the entire block both
+sections were nested inside. A genuinely over-capacity department with a
+real hiring signal was invisible on the CLI report for a reason that has
+nothing to do with capacity.
+
+This was already a known-but-unnoticed drift from the web dashboard:
+`web_server.py`'s `build_report_payload()` has always put
+`capacity_recommendations` at the top level of `/api/report`, independent
+of `budget.total_allocated`, and `static/dashboard.html`'s `loadReport()`
+has always merged it into the `#recs-list` Recommendations panel
+unconditionally (`report.recommendations` + `report.capacity_recommendations`,
+no gate at all). So the dashboard already showed this exact signal while
+the CLI text report silently did not - the same "two consumers of the
+same data disagree" shape checkpoint 133 found between the dashboard and
+`show_task()` for `delegator_token_costs`, just the reverse direction
+(the richer consumer here is the dashboard, not the CLI).
+
+### 🔧 Fix
+
+`generate_report()`'s "Capacity Utilization By Department" and "Capacity
+Recommendations" sections moved out from inside the
+`if budget_summary["total_allocated"] > 0:` block entirely, into their
+own unconditional placement gated only on their own data (`if staffed:`
+/ `if resources["capacity_recommendations"]:`) - the same pattern
+"Agent Trust & Collaboration" above them already uses (gated on its own
+`collaboration_summary()`, not coupled to budget state). The
+budget-specific subsections (the dollar stat lines, over-budget list,
+"Budget Utilization By Department", "Spend By Category") keep the
+original `total_allocated > 0` gate unchanged - that gate's actual
+purpose (don't print an all-zero-dollars panel) still applies to them.
+Full writeup of the defect and the reasoning for the split is now in
+`generate_report()`'s own inline comment at the new block, so a future
+session doesn't have to re-derive why capacity moved outside the budget
+gate. No change to `web_server.py` or `static/dashboard.html` - they
+already behaved correctly; this fix brings the CLI in line with what the
+dashboard already showed.
+
+### Behavior change: yes, named explicitly
+
+`main_v2.py report` (and the underlying `PerformanceAnalytics.generate_report()`
+string, also used by `web_server.py`'s `/api/report` nowhere - the
+dashboard never calls `generate_report()` itself, only `get_resource_summary()`
+directly) now prints "Capacity Utilization By Department" and "Capacity
+Recommendations" whenever any department has at least one registered
+agent, **regardless of whether any department's budget has been
+allocated** - previously these printed only if org-wide
+`total_allocated > 0`. This is a reporting-only change: no task
+execution, budget gate, approval decision, or stored data is touched:
+`decide_on_task()`, `can_execute()`, budget reservation/commit, and the
+dashboard's own behavior are all unaffected. A system with both budgets
+and staffed departments (the common case today) sees no change in output
+at all - confirmed by `test_report_includes_resource_section_when_budgets_exist`
+below, unchanged and still green. A system with staffed-but-unbudgeted
+departments now sees real capacity information it did not before;
+confirmed by the new test and the live CLI exercise below.
+
+### 🧪 Validation
+
+New test `test_report_shows_capacity_recommendations_without_any_budget_allocated`
+in `tests/test_performance_resources.py`: registers one agent at 100%
+utilization, allocates no budget anywhere, asserts `"Resource Overview"`
+stays absent (the dollar-gate fix didn't touch) while `"Capacity
+Utilization By Department"`, `"Capacity Recommendations"`, and the
+department name all appear - plus a sanity assertion on
+`capacity.recommend_actions()` itself so a future change to
+`CapacityManager`'s own threshold can't make this test pass for the
+wrong reason. `python3 -m py_compile` clean on `performance.py` and the
+test file. Test file run twice back-to-back standalone, identical pass
+both times. Full `tests/test_*.py` suite - 126 files (125 + this
+session's no new file, just an added test function) - run twice
+back-to-back from a clean working tree in the background (each exceeded
+the 120s foreground timeout; confirmed via each run's log showing only
+`SUITE_DONE` and zero `FAILED:` lines), zero failures both times.
+Exercised live through the real CLI in an isolated temp directory
+(`config.json` copied in, `PYTHONPATH` set to the repo root): registered
+one agent directly against `data/agent_states.json` at 2/2
+`max_concurrent_tasks` via `add_task()`+`registry.save()`, confirmed
+`data/budgets.json` did not exist at all, then ran `main_v2.py report` -
+output showed "Capacity Utilization By Department" (100%, 2/2 tasks) and
+"Capacity Recommendations" ("Add headcount or redistribute work out of
+cli_demo_dept") with "Resource Overview" correctly absent, matching the
+isolated unit test exactly.
+
+### 📝 Next Steps
+
+- **Flag for the owner, not fixable from inside a session, raised an
+  eleventh time (see above - folded into this session's one push
+  notification rather than sent separately)**: the Routine's stored
+  prompt on claude.ai is still drifted from `DAILY_ROUTINE_PROMPT.md`.
+- **Closed this session**: `generate_report()`'s capacity sections no
+  longer depend on budget allocation state; the CLI and the dashboard now
+  agree on when a real capacity signal is shown.
+- Research: slice 1 (model/provider landscape) checked - all three
+  lineups current, one non-actionable upstream-outage observation
+  (NVIDIA Nemotron 3 Ultra); full entry in `RESEARCH_LOG.md`. Next in
+  rotation: slice 4 (durable execution/persistence).
+- Minor, noticed but out of scope this session: this session's own
+  throwaway repro script called `generate_report()` without passing
+  `registry=` for `get_collaboration_summary()`, and the real shared
+  `data/agent_states.json` trust data (`eng_lead -> design_lead`) leaked
+  into an otherwise-isolated report - a reminder for future sessions
+  writing ad hoc repros against `generate_report()`/`PerformanceAnalytics`
+  methods that default to `_default_agent_registry` when `registry=None`
+  (documented on `get_collaboration_summary()` itself), not a bug in
+  product code - every real call site (`main_v2.py`'s `show_report()`,
+  `web_server.py`'s `build_report_payload()`) already passes no override
+  and intentionally wants the shared registry.
+- All standing policy-question and backlog items from checkpoints
+  42-143's Next Steps remain open and unchanged (token-cost rate,
+  placeholder department heads, `must_approve_over_100k`,
+  `agent_decisions.py:57`'s task-id-prefix budget-tier hack
+  (`needs_approval_over_50k` is never set on any real agent profile and
+  no real task_id ever starts with `"high_budget"` - confirmed dead this
+  session while investigating candidates, left as-is: fixing it "for
+  real" means picking an actual dollar-threshold computation, which is
+  the business-judgement call this project's own conventions reserve for
+  the owner, not a session), `customer_satisfaction`, `EventBus.subscribe()`
+  zero subscribers, `WorkflowStep.input_schema`/`timeout_minutes`/
+  `retry_on_failure`/`max_retries`, `AgentProfile.capabilities`, `core.py`'s
+  `agent_registry`/`skill_registry`, the `.lock` file `.gitignore`
+  question, `rollover_forfeiture_threshold`'s hardcoded default, the
+  three workflow templates' `design_lead`/`ceo`/`tech_lead`
+  `approval_role` identity-scheme fork, `DecisionResult.decision`'s dead
+  `"reject"` branch, `departments.py`'s `get_staff_count()`/
+  `get_staff_range()` band-mismatch note, the negation-handling residual
+  limits (by design), `task_executor_v2.py`'s dead `quality_score = 0.0`
+  initializer, whether `OrganizationDecisionMaker` should be wired up or
+  retired, `performance.py`'s dead `department_metrics`/`system_metrics`
+  state (unrelated to this session's fix - that dead state is the
+  `self.department_metrics`/`self.system_metrics` attributes never
+  actually populated on `self`, not `get_resource_summary()`'s
+  `capacity_recommendations` key this session touched), `delegate_to` as
+  an agent tool (**confirmed already done** while investigating
+  candidates this session - `tools.py`'s `build_delegation_tool()` is
+  registered in `task_executor_v2.py`'s real per-department registry and
+  wired through `_dispatch_delegation()`; this item can be dropped from
+  future Next Steps lists, it was carried forward stale for at least one
+  prior checkpoint), real token cost visibility to budgets (**also
+  confirmed already done** - `task_executor_v2.py`'s `_charge_token_cost()`
+  bills `llm_tokens` to the department budget on every real LLM call;
+  also stale, can be dropped) - unchanged, still open.
+
+### Files Modified
+
+- `performance.py` - `generate_report()`'s "Capacity Utilization By
+  Department" and "Capacity Recommendations" sections moved outside the
+  budget-only `total_allocated > 0` gate, closing the CLI/dashboard
+  disclosure drift described above; full writeup in the method's own
+  inline comment.
+- `tests/test_performance_resources.py` - new test
+  `test_report_shows_capacity_recommendations_without_any_budget_allocated`
+  proves the live defect and pins the fix; existing tests unchanged and
+  still green.
+- `RESEARCH_LOG.md` - new 2027-01-01 entry: slice 1 (model/provider
+  landscape) - all three real-provider lineups confirmed current, one
+  non-actionable NVIDIA hosted-endpoint observation.
+- `DAILY_PROGRESS.md` - this checkpoint.
+
+---
+
 # Daily Progress Report - December 31, 2026
 
 ## 🐛 CHECKPOINT 143: `STRATEGY.PY`'S `APPLY_REALLOCATIONS()` BYPASSED THE CROSS-PROCESS LOCK CHECKPOINTS 137-140 ADDED TO ITS OWN `BUDGETMANAGER` - FLAGGED AND DISMISSED SEVEN TIMES AS "NOT DEMONSTRABLE"

@@ -714,25 +714,54 @@ class PerformanceAnalytics:
                     for category, amount in sorted(breakdown.items(), key=lambda kv: kv[1], reverse=True)
                 ]))
 
-            # Per-department staffing utilization, same reasoning - and same
-            # "skip unstaffed departments" rule CapacityManager.recommend_actions()
-            # already uses, since a 0/0 department has nothing to show.
-            staffed = sorted(
-                (s for s in capacity.organization_report().values() if s.agent_count > 0),
-                key=lambda s: s.utilization_pct(), reverse=True
-            )
-            if staffed:
-                report.append(f"\nCapacity Utilization By Department:")
-                report.append(bar_chart([
-                    (s.department, s.utilization_pct(),
-                     f"{s.utilization_pct():.0%} ({s.current_workload}/{s.total_capacity} tasks)")
-                    for s in staffed
-                ]))
+        # Per-department staffing utilization and hiring/underutilization
+        # recommendations - deliberately OUTSIDE the `total_allocated > 0`
+        # gate above, not nested inside it as it was before this fix.
+        # CapacityManager reads real registered agents and their real
+        # current_workload; it has no idea what any department's budget is,
+        # so a department can be genuinely, demonstrably over capacity with
+        # zero budget allocated anywhere in the org - a fresh system, or one
+        # where budgets simply haven't been set up yet.
+        #
+        # Confirmed live before this fix: one agent registered to
+        # "repro_dept" at 4/4 max_concurrent_tasks (100% utilization, real
+        # workload) with NO budget ever allocated for any department
+        # produced a `capacity.recommend_actions()` entry
+        # (`{"type": "hiring_needed", "department": "repro_dept", ...}`) -
+        # and `generate_report()` printed neither "Capacity Utilization By
+        # Department" nor "Capacity Recommendations" anywhere in the text,
+        # silently dropping a real, actionable signal in exactly the
+        # "clean run, quietly wrong/incomplete" shape this project's
+        # reporting code exists to avoid. The `total_allocated > 0` gate
+        # above was added (see this method's own history) to stop a fresh
+        # system from showing an all-zero Resource Overview panel - a
+        # reason that applies to the dollar figures above, never to
+        # capacity, which this fix's two sections read nothing from.
+        #
+        # This was already a drift from the web dashboard: build_report_payload()
+        # (web_server.py) has always put capacity_recommendations at the top
+        # level of /api/report, independent of budget.total_allocated, and
+        # dashboard.html's loadReport() has always merged it into the
+        # Recommendations list unconditionally - so the dashboard already
+        # showed this exact signal while the CLI text report silently did
+        # not. Moving the gate here does not change the dashboard at all;
+        # it brings the CLI in line with what the dashboard already did.
+        staffed = sorted(
+            (s for s in capacity.organization_report().values() if s.agent_count > 0),
+            key=lambda s: s.utilization_pct(), reverse=True
+        )
+        if staffed:
+            report.append(f"\nCapacity Utilization By Department:")
+            report.append(bar_chart([
+                (s.department, s.utilization_pct(),
+                 f"{s.utilization_pct():.0%} ({s.current_workload}/{s.total_capacity} tasks)")
+                for s in staffed
+            ]))
 
-            if resources["capacity_recommendations"]:
-                report.append(f"\nCapacity Recommendations:")
-                for rec in resources["capacity_recommendations"]:
-                    report.append(f"  - {rec['department']}: {rec['action']}")
+        if resources["capacity_recommendations"]:
+            report.append(f"\nCapacity Recommendations:")
+            for rec in resources["capacity_recommendations"]:
+                report.append(f"  - {rec['department']}: {rec['action']}")
 
         report.append("\n" + "="*60 + "\n")
         return "\n".join(report)

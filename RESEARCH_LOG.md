@@ -18,6 +18,84 @@ reasoning rather than relitigated every week.
 
 ---
 
+## 2027-01-01 — Slice 1: model/provider landscape (NOTHING ACTIONABLE - ALL THREE LINEUPS STILL CURRENT)
+
+Per checkpoint 143's rotation note (`3→5→6→1→4→2`, slice 6/security done
+2026-12-31), this session's slice is 1: model/provider landscape -
+`llm_provider.py` hardcodes model IDs for all three real providers
+(`claude-sonnet-5`/`claude-opus-5`, `gpt-6-sol`/`gpt-6-luna`,
+`nvidia/nemotron-3-ultra-550b-a55b`), and a silent deprecation degrades
+real tool-calling turns the same way checkpoint 142 found for the OpenAI
+lineup a retirement ago.
+
+**Anthropic (`claude-sonnet-5`, `claude-opus-5` - `llm_provider.py` lines
+154-155/400-401).** `WebFetch` against `platform.claude.com`'s own model
+deprecations table (2027-01-01): both listed `Active`, `Deprecated: N/A`.
+Tentative retirement dates are `claude-sonnet-5`: not sooner than June 30,
+2027; `claude-opus-5`: not sooner than July 24, 2027 - both roughly six
+months out, and Anthropic's own policy gives at least 60 days' notice
+before any retirement actually lands. Newer dated snapshots exist in the
+same family (`claude-sonnet-5-6`/`claude-opus-5-6`, this session's own
+runtime model per its system context) but adopting a newer snapshot ahead
+of any deprecation notice is a design preference, not a risk finding -
+noted, not actioned, consistent with "research informs design; it never
+licenses a change nobody asked for."
+
+**OpenAI (`gpt-6-sol`, `gpt-6-luna` - checkpoint 141/142's lineup).**
+`WebSearch` found no evidence either model is itself being retired; both
+still appear only as *replacement targets* for other models being retired
+(GPT-4o/GPT-4.1 families -> `gpt-6-luna` on January 14, 2027, already
+known since checkpoint 141; `gpt-5.1`/`gpt-5.3-codex` -> `gpt-6-sol` and
+`gpt-5.4-nano` -> `gpt-6-luna`, both dated April 1, 2027, not January).
+Several sources were third-party blogs repeating OpenAI's own
+`developers.openai.com/api/docs/deprecations` page rather than independent
+confirmations - treated as corroborating, not authoritative, per this
+log's existing sourcing standard. Checkpoint 142's `reasoning_effort="none"`
+fix for `_call_openai_tools` was not re-verified against new OpenAI
+documentation this session (no code or API surface changed since
+2026-12-30 that would invalidate it); re-confirming that specific claim
+from OpenAI's own current docs, rather than the secondary sources
+checkpoint 142 already cited, remains open for a future model/provider
+slice if time allows.
+
+**Nvidia (`nvidia/nemotron-3-ultra-550b-a55b` - `llm_provider.py:290`).**
+No scheduled deprecation found. `WebSearch` did surface several
+`forums.developer.nvidia.com` threads (most recent within the past few
+weeks) reporting this exact model/function returning HTTP 400 `"DEGRADED
+function cannot be invoked"` on NVIDIA's hosted `build.nvidia.com`
+endpoint, sibling models on the same platform reportedly unaffected.
+**Checked against this repo's actual code, not just the forum reports**:
+`_call_nvidia()` already wraps the whole API call in a bare
+`try/except Exception`, already prints a truncated warning and falls back
+to `_mock_response()` on any failure (`llm_provider.py:280-308`) - the
+exact same shape every other real-provider method in this file uses
+(`_call_gemini`, `_call_groq`). A `DEGRADED`/HTTP 400 response from the
+SDK raises like any other API error, so it is caught and degraded
+identically to an invalid key or a network timeout; nothing in this
+repo's code path is broken by it, live or otherwise. **Verdict: not
+actionable in code.** This looks like a transient upstream outage on
+NVIDIA's free-tier hosted function (user reports, not an announced
+retirement) that this project's existing graceful-degradation design
+already absorbs without a crash or a fabricated response; there is no
+`NVIDIA_API_KEY` configured in this container to confirm live either way,
+consistent with every other real-provider check this log has made. Worth
+a one-line note for a future slice 1 pass to see whether the forum
+reports persist or resolve, not a code change today.
+
+**Verdict: nothing to change in `llm_provider.py` this session.** All
+three real-provider model IDs are confirmed current as of 2027-01-01;
+the one live issue found (Nvidia's hosted endpoint) is an upstream
+availability problem this project's own fallback design already handles
+correctly, not a code defect. Today's build task came from priority 3
+(a demonstrated defect in an unaudited corner - `performance.py`'s report
+generator) rather than from this research pass, per the routine's own
+"if research turns up nothing actionable, audit and build anyway" rule.
+Next in rotation: slice 4 (durable execution/persistence - relevant only
+if Postgres is ever on the table; standing answer has been "not yet" each
+time it's come up).
+
+---
+
 ## 2026-12-31 — Slice 6: security advisories (NOTHING ACTIONABLE, ONE PATTERN CHECKED AND DOCUMENTED)
 
 Per checkpoint 142's rotation note (`3→5→6→1→4→2`, slice 5/observability
